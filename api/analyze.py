@@ -230,11 +230,11 @@ def _save_violation(db: Session, task: AnalysisTask, pipeline, item: dict, evide
     suffix = "_helmet" if is_helmet else ""   # 1 xe có thể có cả 2 lỗi -> không ghi đè ảnh
     evidence_fname = f"evid_{task.id}_{tid}{suffix}.jpg"
     evidence = evidence_frame
-    if is_helmet and item.get("highlight_bbox") is not None and evidence_frame is not None:
-        # Khoanh xe máy vi phạm trên ảnh bằng chứng (cùng màu hồng của khung "không đội mũ")
+    if item.get("highlight_bbox") is not None and evidence_frame is not None:
+        # Khoanh xe vi phạm trên ảnh bằng chứng: hồng (không đội mũ) / đỏ (vượt đèn đỏ, dừng sai vạch)
         evidence = evidence_frame.copy()
         hx1, hy1, hx2, hy2 = item["highlight_bbox"]
-        cv2.rectangle(evidence, (hx1 - 4, hy1 - 4), (hx2 + 4, hy2 + 4), helmet_color, 3)
+        cv2.rectangle(evidence, (hx1 - 4, hy1 - 4), (hx2 + 4, hy2 + 4), helmet_color if is_helmet else (0, 0, 255), 3)
     if evidence is not None:
         cv2.imwrite(os.path.join(EVIDENCE_DIR, evidence_fname), evidence)
     plate_fname = None

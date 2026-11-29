@@ -4,7 +4,8 @@
 #   - api/analyze.py    (phân tích từ giao diện web, lưu vi phạm vào database)
 # => Thêm / sửa tính năng nhận diện chỉ cần sửa 1 chỗ, hai luồng luôn cho kết quả giống nhau.
 #
-# Mỗi khung hình: chuẩn hoá 1280x720 + tăng nét -> 5 mô hình YOLO -> vạch dừng -> theo dõi quỹ đạo (vượt đèn)
+# Mỗi khung hình: chuẩn hoá 1280x720 + tăng nét -> 3 mô hình YOLO (phương tiện, biển số, mô hình GỘP
+# đèn + vạch dừng + mũ bảo hiểm) -> vạch dừng -> theo dõi quỹ đạo (vượt đèn)
 # -> biển số -> vi phạm không đội mũ (toàn khung hình) -> vẽ khung + HUD -> ghép sidebar.
 from dataclasses import dataclass, field
 
@@ -17,12 +18,13 @@ from models.weights import (
 
 # Mô hình phát hiện chạy trên mỗi khung hình: key -> (tên hiển thị, đường dẫn file weights, module)
 # Đường dẫn lấy từ models/weights.py — đúng file mà các module models/*.py thực sự nạp.
+# Đèn / mũ / vạch dừng: 3 nhóm lớp của CÙNG một mô hình gộp (3loaivpgt.pt) -> vẫn thống kê riêng từng nhóm.
 MODEL_INFO = {
     "Vehicle": ("Vehicle Detector + ByteTrack", VEHICLE_WEIGHTS, "models.vehicle"),
-    "Traffic Light": ("Traffic Light Classifier", TRAFFIC_LIGHT_WEIGHTS, "models.traffic_light"),
-    "Helmet": ("Helmet Detector", HELMET_WEIGHTS, "models.helmet"),
+    "Traffic Light": ("Traffic Light (combined model)", TRAFFIC_LIGHT_WEIGHTS, "models.combined"),
+    "Helmet": ("Helmet (combined model)", HELMET_WEIGHTS, "models.combined"),
     "License Plate": ("License Plate Detector", LICENSE_PLATE_WEIGHTS, "models.license_plate"),
-    "Stop Line": ("Stop Line Detector", STOP_LINE_WEIGHTS, "models.stop_line"),
+    "Stop Line": ("Stop Line (combined model)", STOP_LINE_WEIGHTS, "models.combined"),
 }
 # Mô hình đọc ký tự biển số: chạy trên ảnh cắt biển số (không có thống kê theo khung hình)
 OCR_INFO = ("Plate Character OCR", OCR_WEIGHTS, "models.ocr")
@@ -49,20 +51,17 @@ def reset_vehicle_tracker():
 class TrafficPipeline:
     def __init__(self, fps: float):
         # Nạp mô hình khi tạo pipeline (không làm chậm lúc khởi động server)
-        from models.traffic_light import detect_traffic_light
+        from models.combined import detect_combined
         from models.license_plate import detect_license_plate
         from models.vehicle import detect_vehicle
-        from models.stop_line import detect_stopline
-        from models.helmet import detect_helmet
         from utils.traffic_violation import TrafficViolationTracker
         from utils.helmet_violation import HelmetViolationDetector
         from utils.violation_sidebar import ViolationSidebar
         from utils.ROI import StoplineStabilizer
 
+        # Mô hình gộp chạy 1 lần, trả về 3 nhóm "Traffic Light" / "Stop Line" / "Helmet"
+        self._detect_combined = detect_combined
         self._detect = {
-            "Stop Line": detect_stopline,
-            "Traffic Light": detect_traffic_light,
-            "Helmet": detect_helmet,
             "License Plate": detect_license_plate,
             "Vehicle": lambda f: detect_vehicle(f, track=True),
         }
@@ -70,7 +69,7 @@ class TrafficPipeline:
         self.width, self.height = PROCESS_SIZE
         self.sidebar = ViolationSidebar(sidebar_width=SIDEBAR_WIDTH, height=self.height, fps=fps, max_cards=4)
         # Vượt đèn đỏ: quan sát quỹ đạo tối đa 5 s, lệch ngang 25 px = rẽ, tiến sâu 150 px = đi thẳng
-        self.tracker = TrafficViolationTracker(fps=fps, observe_seconds=5.0, turn_threshold_px=25, deep_threshold_px=150)
+        self.tracker = TrafficViolationTracker(fps=fps, observe_seconds=5.0, deep_threshold_px=150)
         self.helmet_detector = HelmetViolationDetector(fps=fps)   # không đội mũ — toàn khung hình
         self.active_stopline = None                              # bbox vạch dừng đã làm mượt (dùng để vẽ)
         self.stopline_segment = None                             # đoạn thẳng vạch dừng ((xa, ya), (xb, yb))
@@ -87,6 +86,7 @@ class TrafficPipeline:
     # ───────────────────────────── 1 khung hình ─────────────────────────────
     def process(self, raw_frame, frame_idx: int) -> FrameResult:
         from utils.draw_detections import NO_HELMET_COLOR, draw_detections
+        from utils.ROI import draw_roi
         from utils.frame_enhance import enhance_frame
         from utils.helmet_violation import make_subject_crop
 
@@ -97,8 +97,9 @@ class TrafficPipeline:
             frame = cv2.resize(orig_frame, (W, H), interpolation=cv2.INTER_AREA)
         frame = enhance_frame(frame, sharpen_amount=0.30, contrast_clip=1.4)
 
-        # 5 mô hình YOLO
-        res = {key: list(fn(frame)) for key, fn in self._detect.items()}
+        # 3 mô hình YOLO: phương tiện, biển số, và mô hình gộp (tách thành đèn / vạch dừng / mũ)
+        res = self._detect_combined(frame)
+        res.update({key: list(fn(frame)) for key, fn in self._detect.items()})
         for key, r in res.items():
             boxes = r[0].boxes if r else None
             if boxes is not None and len(boxes) > 0:
@@ -125,8 +126,12 @@ class TrafficPipeline:
             traffic_light_boxes=light.boxes, light_names=light.names,
             stopline_bbox=self.active_stopline, stopline_segment=self.stopline_segment,
         )
+        # Xe đang theo dõi bị che rồi hiện lại với ID mới: tracker đã nối trạng thái, chuyển nốt phiếu biển số
+        for old_tid, new_tid in self.tracker.pop_relinks():
+            self.sidebar.relink_plates(old_tid, new_tid)
         rec_boxes = self.tracker.get_recognized_boxes(vehicle.boxes)
-        self.sidebar.update_plates(rec_boxes, plate.boxes, frame, frame_idx, orig_frame=orig_frame)
+        self.sidebar.update_plates(rec_boxes, plate.boxes, frame, frame_idx, orig_frame=orig_frame,
+                                   all_vehicle_boxes=vehicle.boxes)
         self.sidebar.refresh_violation_plates()   # vi phạm đã ghi: thay bằng biển số bình chọn mới nhất
         prev_count = len(self.sidebar.violations_history)
         self.sidebar.check_violations(self.tracker, frame, frame_idx, orig_frame=orig_frame)
@@ -139,11 +144,18 @@ class TrafficPipeline:
                 subject_crop=make_subject_crop(frame, hv["bbox"], hv["head_boxes"], orig_frame=orig_frame),
             )
             self.no_helmet_conf[hv["track_id"]] = hv["confidence"]
+        # Cùng một xe bị đổi ID sau khi đã vi phạm: chuyển vi phạm cũ sang ID mới thay vì ghi trùng
+        for old_tid, new_tid in self.helmet_detector.pop_relinks():
+            self.sidebar.relink_violation(old_tid, new_tid, "NO_HELMET")
+            if old_tid in self.no_helmet_conf:
+                self.no_helmet_conf[new_tid] = self.no_helmet_conf[old_tid]
 
         new_items = self.sidebar.violations_history[: len(self.sidebar.violations_history) - prev_count]
         evidence_frame = frame.copy() if new_items else None     # ảnh bằng chứng: trước khi vẽ HUD / khung
 
-        # Vẽ: quỹ đạo + HUD -> đèn, mũ (khung vi phạm = chính khung mũ của mô hình), vạch dừng
+        # Vẽ: ROI TOP / BOTTOM (lớp dưới cùng) -> quỹ đạo + HUD -> đèn, mũ (khung vi phạm = chính khung mũ
+        # của mô hình), vạch dừng
+        frame = draw_roi(frame, self.stopline_segment)
         frame = self.tracker.draw_visuals(
             frame, frame_idx,
             extra_lines=[("Không đội mũ bảo hiểm", self.helmet_detector.violation_count, NO_HELMET_COLOR)],

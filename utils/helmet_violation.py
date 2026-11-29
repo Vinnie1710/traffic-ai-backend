@@ -35,6 +35,14 @@ def _iou(a, b):
     return inter / union if union > 0 else 0.0
 
 
+def _overlap_small(a, b):
+    """Phần giao / diện tích khung NHỎ hơn: 1.0 = khung nhỏ nằm trọn trong khung lớn."""
+    ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    small = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return ix * iy / small if small > 0 else 0.0
+
+
 def _is_motorbike(cls_name):
     t = (cls_name or "").lower()
     return "xe may" in t or "motor" in t
@@ -84,9 +92,22 @@ class HelmetViolationDetector:
         self.min_decisive_px = int(min_decisive_px)
         self.min_decisive_frames = int(min_decisive_frames)
 
-        # {track_id: {status, cls_name, bbox, observed, no_helmet, last_frame, heads, evidence_heads}}
+        # {track_id: {status, cls_name, bbox, observed, no_helmet, last_frame, heads, evidence_heads,
+        #             first_bbox, first_frame, duplicate_of}}
         self.tracks = {}
         self.violation_count = 0
+        # ByteTrack đôi khi mất dấu rồi gán ID MỚI cho cùng chiếc xe -> xe đã bị kết luận vi phạm có thể bị
+        # kết luận lần 2 với ID mới. ID mới xuất hiện trong relink_seconds sau khi xe vi phạm biến mất, ngay tại
+        # chỗ xe đó biến mất -> coi là cùng xe: không ghi vi phạm mới, báo (ID cũ, ID mới) qua pop_relinks().
+        self.relink_frames = max(int(self.fps * 1.5), 1)
+        self._relinks = []
+        # Mô hình phương tiện đôi khi cho CÙNG một xe máy 2 khung chồng lên nhau (khung cao gồm cả người + khung
+        # thấp chỉ thân xe), ByteTrack theo dõi cả hai với 2 ID cùng lúc -> cả hai cùng thấy một cái đầu trần và
+        # bị ghi vi phạm 2 lần (1phut.mov: ID 117 khung 53 và ID 86 khung 65, khung 86 nằm ~95% trong khung 117).
+        # Hai ID có khung nhỏ nằm >= same_overlap trong khung kia ở >= same_min_frames frame -> coi là cùng xe.
+        self.same_overlap = 0.85
+        self.same_min_frames = 3
+        self._same_hits = {}            # (id nhỏ, id lớn) -> số frame chồng gần trọn
 
     # ───────────────────────────── CẬP NHẬT ─────────────────────────────
     def update(self, frame_idx, vehicle_boxes, vehicle_names, helmet_boxes, helmet_names):
@@ -109,6 +130,11 @@ class HelmetViolationDetector:
             motos.append((int(box.id[0]), bbox, cls_name))
         if not motos:
             return []
+        for a in range(len(motos)):
+            for b in range(a + 1, len(motos)):
+                if _overlap_small(motos[a][1], motos[b][1]) >= self.same_overlap:
+                    key = (min(motos[a][0], motos[b][0]), max(motos[a][0], motos[b][0]))
+                    self._same_hits[key] = self._same_hits.get(key, 0) + 1
 
         # 2. Khung đầu đủ tin cậy và đủ lớn
         raw = []
@@ -159,11 +185,21 @@ class HelmetViolationDetector:
         # 3. Bỏ phiếu theo thời gian
         new_violations = []
         for tid, bbox, cls_name in motos:
+            is_new = tid not in self.tracks
             t = self.tracks.setdefault(tid, {
                 "status": STATUS_CHECKING, "cls_name": cls_name, "observed": 0, "no_helmet": 0, "conf_sum": 0.0,
                 "w_total": 0.0, "w_no_helmet": 0.0, "decisive": 0,
                 "bbox": bbox, "last_frame": frame_idx, "heads": [], "evidence_heads": [],
+                "first_bbox": bbox, "first_frame": frame_idx, "duplicate_of": None,
             })
+            if is_new:
+                prev = self._find_lost_violator(tid, bbox, frame_idx)
+                if prev is not None:
+                    # Cùng xe vừa bị kết luận vi phạm, chỉ đổi ID -> giữ trạng thái vi phạm, không bỏ phiếu lại
+                    t["status"] = STATUS_VIOLATION
+                    t["duplicate_of"] = prev
+                    t["evidence_heads"] = list(self.tracks[prev]["evidence_heads"])
+                    self._relinks.append((prev, tid))
             t.update(bbox=bbox, cls_name=cls_name, last_frame=frame_idx, heads=assigned[tid])
             # Đầu "uncertain" (phân vân, có thể là mũ đen) không góp phiếu nào
             voting = [hb for hb in assigned[tid] if hb[1] != "uncertain"]
@@ -191,6 +227,12 @@ class HelmetViolationDetector:
                 and t["decisive"] >= self.min_decisive_frames   # đủ frame thấy rõ đầu trần (đầu đủ to)
                 and bare   # kết luận đúng frame đang thấy người không đội mũ => ảnh bằng chứng rõ ràng
             ):
+                twin = self._twin_violator(tid, frame_idx)
+                if twin is not None:
+                    # Khung trùng của một xe ĐÃ bị ghi vi phạm -> chỉ đánh dấu, không ghi thêm lần nữa
+                    t["status"] = STATUS_VIOLATION
+                    t["duplicate_of"] = twin
+                    continue
                 t["status"] = STATUS_VIOLATION
                 t["violation_frame"] = frame_idx
                 self.violation_count += 1
@@ -205,6 +247,47 @@ class HelmetViolationDetector:
                     "confidence": round(t["conf_sum"] / t["no_helmet"], 4),
                 })
         return new_violations
+
+    # ───────────────────────────── CHỐNG GHI TRÙNG KHI ĐỔI ID ─────────────────────────────
+    def _find_lost_violator(self, tid, bbox, frame_idx):
+        """
+        ID mới `tid` vừa xuất hiện: có phải xe đã bị kết luận vi phạm, vừa mất dấu ngay tại chỗ này không?
+        Điều kiện: xe cũ đã VI PHẠM, đã biến mất (không còn ở frame này), biến mất chưa quá relink_frames,
+        và khung đầu tiên của ID mới trùng vị trí khung cuối của xe cũ (tâm nằm trong khung cũ nới 25% / IoU ≥ 0.2).
+        Trả về ID cũ (gần nhất) hoặc None.
+        """
+        cx, cy = (bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0
+        best = None
+        for otid, o in self.tracks.items():
+            if otid == tid or o["status"] != STATUS_VIOLATION:
+                continue
+            gap = frame_idx - o["last_frame"]
+            if gap <= 0 or gap > self.relink_frames:
+                continue
+            x1, y1, x2, y2 = o["bbox"]
+            mx, my = 0.25 * (x2 - x1), 0.25 * (y2 - y1)
+            inside = x1 - mx <= cx <= x2 + mx and y1 - my <= cy <= y2 + my
+            if inside or _iou(bbox, o["bbox"]) >= 0.2:
+                if best is None or o["last_frame"] > self.tracks[best]["last_frame"]:
+                    best = otid
+        return best
+
+    def _twin_violator(self, tid, frame_idx):
+        """ID đã vi phạm mà khung xe từng chồng gần trọn lên khung của `tid` (cùng một xe, 2 khung) và còn thấy
+        gần đây (<= relink_frames). Trả về ID đó hoặc None."""
+        for (a, b), hits in self._same_hits.items():
+            if hits < self.same_min_frames or tid not in (a, b):
+                continue
+            other = b if a == tid else a
+            o = self.tracks.get(other)
+            if o and o["status"] == STATUS_VIOLATION and frame_idx - o["last_frame"] <= self.relink_frames:
+                return other
+        return None
+
+    def pop_relinks(self):
+        """Các cặp (ID cũ, ID mới) của cùng một xe vi phạm phát hiện từ lần gọi trước -> pipeline chuyển vi phạm."""
+        out, self._relinks = self._relinks, []
+        return out
 
     # ───────────────────────────── HIỂN THỊ ─────────────────────────────
     def violation_heads(self, frame_idx):

@@ -1,11 +1,14 @@
-# Module xử lý vạch dừng (stopline): ước lượng, ổn định và xác định phía của xe so với vạch.
+# Module xử lý vạch dừng (stopline) theo 3 bước:
+#   1. estimate_stopline_segment : tìm đúng hướng vạch trong khung của mô hình (Otsu + fitLine) -> đoạn AB.
+#   2. StoplineStabilizer        : ổn định vạch theo thời gian (trung vị -> khoá -> mở khoá khi lệch hẳn).
+#   3. split_roi / draw_roi      : chia khung hình thành ROI TOP / ROI BOTTOM theo đường AB và vẽ lên video.
 #
 # Vạch dừng được biểu diễn là một ĐOẠN THẲNG (A, B) thay vì bounding box thẳng trục:
 #   - Đúng cả khi camera đặt chéo và vạch dừng nằm xiên trên ảnh.
 #   - ROI TOP / ROI BOTTOM = hai phía của đường thẳng đi qua A, B (kéo dài hết khung hình).
-#   - Xe ở phía nào được xác định bằng khoảng cách có dấu (tích có hướng) -> O(1), không cần polygon test.
+# Việc xét XE nằm phía nào của vạch là logic phát hiện vi phạm -> traffic_violation.signed_distance.
 #
-# Dùng ở: pipeline.py (StoplineStabilizer), traffic_violation.py (signed_distance, horizontal_segment_from_bbox).
+# Dùng ở: pipeline.py (StoplineStabilizer, draw_roi), traffic_violation.py (horizontal_segment_from_bbox).
 from collections import deque
 import math
 
@@ -66,20 +69,6 @@ def estimate_stopline_segment(frame, bbox, min_contrast=30):
     yl = float(np.clip(y0 + slope * (0 - x0), 0, ch - 1))
     yr = float(np.clip(y0 + slope * ((cw - 1) - x0), 0, ch - 1))
     return (float(x1), y1 + yl), (float(x2), y1 + yr)
-
-
-def signed_distance(point, segment):
-    """
-    Khoảng cách có dấu (pixel) từ điểm tới đường thẳng đi qua đoạn vạch dừng.
-      < 0 : phía trên vạch (hướng vào giao lộ — ROI TOP)
-      > 0 : phía dưới vạch (làn tiếp cận — ROI BOTTOM)
-    """
-    (ax, ay), (bx, by) = segment
-    if bx < ax:
-        ax, ay, bx, by = bx, by, ax, ay
-    dx, dy = bx - ax, by - ay
-    n = math.hypot(dx, dy) or 1.0
-    return (dx * (point[1] - ay) - dy * (point[0] - ax)) / n
 
 
 # ───────────────────────────── Ổn định vạch dừng theo thời gian ─────────────────────────────
@@ -158,4 +147,56 @@ class StoplineStabilizer:
                 self._deviate_count = 0
 
         return self.bbox, self.segment
+
+
+# ───────────────────────────── Chia và vẽ ROI TOP / ROI BOTTOM ─────────────────────────────
+
+ROI_TOP_COLOR = (60, 60, 230)       # BGR đỏ   — trong giao lộ (đã qua vạch)
+ROI_BOTTOM_COLOR = (90, 190, 60)    # BGR xanh — làn tiếp cận (chưa qua vạch)
+ROI_ALPHA = 0.16                    # độ đậm lớp phủ: đủ thấy vùng mà không che xe / biển số
+SHOW_ROI_LABEL = False              # True: ghi chữ "ROI TOP" / "ROI BOTTOM" cạnh vạch (đang tắt: chỉ tô màu)
+
+
+def split_roi(segment, width, height):
+    """
+    Chia khung hình thành 2 đa giác theo đường thẳng đi qua đoạn vạch dừng AB (kéo dài hết chiều ngang).
+
+    Returns:
+        (top_poly, bottom_poly): mảng int32 (4, 2) dùng được cho cv2.fillPoly;
+        top = phía trên vạch (trong giao lộ), bottom = phía dưới vạch (làn tiếp cận).
+        Đa giác kéo vượt mép ảnh, cv2.fillPoly tự cắt theo khung hình.
+    """
+    (ax, ay), (bx, by) = segment
+    slope = (by - ay) / (bx - ax) if bx != ax else 0.0
+    y_left = ay + slope * (0 - ax)
+    y_right = ay + slope * ((width - 1) - ax)
+    far = 10 * (height + width)   # xa hẳn ra ngoài ảnh -> 2 đa giác luôn lồi, không tự cắt
+    top = np.array([(0, y_left), (width - 1, y_right), (width - 1, -far), (0, -far)])
+    bottom = np.array([(0, y_left), (width - 1, y_right), (width - 1, height + far), (0, height + far)])
+    return np.round(top).astype(np.int32), np.round(bottom).astype(np.int32)
+
+
+def draw_roi(frame, segment, alpha=ROI_ALPHA):
+    """
+    Phủ màu bán trong suốt lên 2 vùng ROI (tại chỗ) và trả về frame.
+    Gọi TRƯỚC khi vẽ khung xe / quỹ đạo để các lớp đó nằm trên lớp ROI.
+    Chưa có vạch dừng (segment None) -> không vẽ gì.
+    """
+    if segment is None:
+        return frame
+    h, w = frame.shape[:2]
+    top, bottom = split_roi(segment, w, h)
+    overlay = frame.copy()
+    cv2.fillPoly(overlay, [top], ROI_TOP_COLOR)
+    cv2.fillPoly(overlay, [bottom], ROI_BOTTOM_COLOR)
+    cv2.addWeighted(overlay, alpha, frame, 1.0 - alpha, 0, dst=frame)
+
+    if SHOW_ROI_LABEL:
+        y_left = int(top[0][1])
+        font, scale = cv2.FONT_HERSHEY_SIMPLEX, 0.45
+        for text, y, color in (("ROI TOP", y_left - 8, ROI_TOP_COLOR), ("ROI BOTTOM", y_left + 18, ROI_BOTTOM_COLOR)):
+            y = int(np.clip(y, 14, h - 6))
+            cv2.putText(frame, text, (8, y), font, scale, (0, 0, 0), 3, cv2.LINE_AA)   # viền tối cho dễ đọc
+            cv2.putText(frame, text, (8, y), font, scale, color, 1, cv2.LINE_AA)
+    return frame
 

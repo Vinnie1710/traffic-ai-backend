@@ -14,11 +14,16 @@ def _resolve(env_name: str, default: str) -> str:
 
 
 VEHICLE_WEIGHTS = _resolve("VEHICLE_WEIGHTS", "weights_demo/phuongtienmoi.pt")
-TRAFFIC_LIGHT_WEIGHTS = _resolve("TRAFFIC_LIGHT_WEIGHTS", "weights_demo/dengiaothong.pt")
-HELMET_WEIGHTS = _resolve("HELMET_WEIGHTS", "weights_demo/mubaohiem.pt")
 LICENSE_PLATE_WEIGHTS = _resolve("LICENSE_PLATE_WEIGHTS", "weights_demo/biensoxe.pt")
-STOP_LINE_WEIGHTS = _resolve("STOP_LINE_WEIGHTS", "weights_demo/vachdung.pt")
 OCR_WEIGHTS = _resolve("OCR_WEIGHTS", "weights_demo/kytu.pt")
+
+# Mô hình GỘP 3 loại: đèn giao thông (9 lớp) + vạch dừng (stop_line) + mũ bảo hiểm (helmet / no_helmet).
+# Thay cho 3 file riêng cũ (dengiaothong.pt, vachdung.pt, mubaohiem.pt) — chạy 1 lần / khung hình (models/combined.py).
+COMBINED_WEIGHTS = _resolve("COMBINED_WEIGHTS", "weights_demo/3loaivpgt.pt")
+# Giữ 3 tên cũ (thống kê, trang trạng thái, CSDL dùng) nhưng cùng trỏ tới file gộp
+TRAFFIC_LIGHT_WEIGHTS = COMBINED_WEIGHTS
+STOP_LINE_WEIGHTS = COMBINED_WEIGHTS
+HELMET_WEIGHTS = COMBINED_WEIGHTS
 
 
 def weight_label(path: str) -> str:

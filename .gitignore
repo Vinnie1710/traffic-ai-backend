@@ -42,3 +42,7 @@ runs/
 static/uploads/
 static/outputs/
 static/evidence/
+
+# File test và tài liệu thuyết trình (chỉ dùng cục bộ)
+test_*.py
+thuyet_trinh*.md

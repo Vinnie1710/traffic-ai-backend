@@ -1,7 +1,9 @@
-# main.py — chạy phân tích 1 video từ dòng lệnh: ghi output.mp4 + in bảng tổng kết.
+# main.py — chạy phân tích 1 video từ dòng lệnh: ghi video kết quả + in bảng tổng kết.
 # Xử lý từng khung hình dùng CHUNG pipeline với giao diện web (utils/pipeline.py).
-#   Cách chạy:  python main.py "video 18s.mp4"                 (ghi output.mp4)
-#               python main.py "video 18s.mp4" ket_qua.mp4     (chọn tên file kết quả)
+#   Cách chạy:  python main.py "video 18s.mp4"                 (ghi output_1.mp4, lần sau output_2.mp4, ...)
+#               python main.py "video 18s.mp4" ket_qua.mp4     (chọn tên; đã có file đó -> ket_qua_1.mp4, ...)
+# Không bao giờ ghi đè video kết quả của lần chạy trước.
+import os
 import sys
 import time
 from collections import defaultdict
@@ -114,7 +116,25 @@ def print_summary(
 
     print(f"\n{sep}\n")
 
-def run(video_path: str, output_path: str = "output.mp4") -> None:
+def next_output_path(requested: str | None = None) -> str:
+    """
+    Tên file kết quả chưa tồn tại, để mỗi lần chạy ra 1 file mới:
+    - Không chỉ định: output_1.mp4, output_2.mp4, ... (số nhỏ nhất còn trống).
+    - Chỉ định tên: dùng nguyên tên nếu chưa có; đã có -> thêm _1, _2, ... trước phần mở rộng.
+    """
+    if requested and not os.path.exists(requested):
+        return requested
+    base, ext = os.path.splitext(requested or "output.mp4")
+    ext = ext or ".mp4"
+    n = 1
+    while os.path.exists(f"{base}_{n}{ext}"):
+        n += 1
+    return f"{base}_{n}{ext}"
+
+
+def run(video_path: str, output_path: str | None = None) -> None:
+    output_path = next_output_path(output_path)
+    print(f"Video kết quả sẽ ghi vào: {output_path}")
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise RuntimeError(f"Không mở được video {video_path}")
@@ -169,4 +189,4 @@ def run(video_path: str, output_path: str = "output.mp4") -> None:
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit('Cách chạy: python main.py "<đường dẫn video>" [video_ket_qua.mp4]')
-    run(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "output.mp4")
+    run(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None)

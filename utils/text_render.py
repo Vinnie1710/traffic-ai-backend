@@ -79,7 +79,7 @@ class TextLayer:
         """Vẽ toàn bộ chữ lên vùng canvas[:, x0:x1] (canvas BGR; màu truyền vào cũng là BGR)."""
         if not self.items:
             return
-        if Image is None or _font("sans", 13) is None:
+        if Image is None or ImageDraw is None or _font("sans", 13) is None:
             for x, y, text, color, size, kind, align in self.items:
                 w = self.width(text, size, kind)
                 tx = x - w if align == "right" else x

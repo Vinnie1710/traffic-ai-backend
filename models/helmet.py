@@ -1,16 +1,4 @@
-from ultralytics import YOLO
-from ultralytics.engine.results import Results
-from models.weights import HELMET_WEIGHTS   # đổi mô hình: HELMET_WEIGHTS=<file .pt> trong .env
-from models.yolo_types import INFER_KW, as_results
-
-model = YOLO(HELMET_WEIGHTS)
-
-
-def detect_helmet(image) -> list[Results]:
-    result = model.predict(
-        source=image,
-        conf=0.25,
-        verbose=False,
-        **INFER_KW,
-    )
-    return as_results(result)
+# models/helmet.py
+# Mũ bảo hiểm nay lấy từ mô hình GỘP 3 loại (models/combined.py, weights_demo/3loaivpgt.pt).
+# Giữ module này để code cũ "from models.helmet import ..." vẫn chạy; không nạp file weights riêng nữa.
+from models.combined import detect_helmet, model  # noqa: F401

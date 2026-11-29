@@ -110,6 +110,33 @@ def _dot(canvas, x, y, color, r=3):
     cv2.circle(canvas, (x, y), r, color, -1, cv2.LINE_AA)
 
 
+def make_vehicle_crop(frame, bbox, orig_frame=None, pad=0.12, min_height=240):
+    """
+    Ảnh cận cảnh xe + người lái (bằng chứng vượt đèn đỏ): cắt quanh khung xe, nới thêm `pad` mỗi bên,
+    lấy từ khung gốc độ phân giải cao nếu có, phóng to tới chiều cao tối thiểu `min_height`.
+    Trả về ảnh BGR hoặc None.
+    """
+    if bbox is None or frame is None:
+        return None
+    src = orig_frame if orig_frame is not None else frame
+    h, w = frame.shape[:2]
+    sh, sw = src.shape[:2]
+    sx, sy = sw / float(w), sh / float(h)
+    x1, y1, x2, y2 = bbox
+    bw, bh = x2 - x1, y2 - y1
+    cx1, cx2 = max(0, int(x1 - pad * bw)), min(w, int(x2 + pad * bw))
+    cy1, cy2 = max(0, int(y1 - pad * bh)), min(h, int(y2 + pad * bh))
+    if cx2 - cx1 < 4 or cy2 - cy1 < 4:
+        return None
+    crop = src[int(cy1 * sy):int(cy2 * sy), int(cx1 * sx):int(cx2 * sx)]
+    if crop.size == 0:
+        return None
+    scale = max(1.0, min_height / float(crop.shape[0]))
+    if scale > 1.0:
+        return cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    return crop.copy()
+
+
 class PlateVoteTracker:
     """
     Theo dõi và biểu quyết biển số xe qua nhiều frame theo thuật toán từ nd_bien.py:
@@ -150,6 +177,24 @@ class PlateVoteTracker:
                 if self._better(crop, conf, prev_crop, prev_conf):
                     t["crops"][clean_t] = (crop.copy(), conf)
 
+    def transfer(self, old_id, new_id):
+        """Cùng một xe đổi ID: gộp phiếu + ảnh biển của ID cũ vào ID mới."""
+        old = self.tracks.pop(old_id, None)
+        if old is None:
+            return
+        new = self.tracks.get(new_id)
+        if new is None:
+            self.tracks[new_id] = old
+            return
+        for text, confs in old["votes"].items():
+            new["votes"].setdefault(text, []).extend(confs)
+        for text, (crop, conf) in old["crops"].items():
+            prev_crop, prev_conf = new["crops"].get(text, (None, 0.0))
+            if self._better(crop, conf, prev_crop, prev_conf):
+                new["crops"][text] = (crop, conf)
+        if old["best_crop"] is not None and self._better(old["best_crop"], old["best_conf"], new["best_crop"], new["best_conf"]):
+            new["best_crop"], new["best_conf"] = old["best_crop"], old["best_conf"]
+
     @staticmethod
     def _better(crop, conf, prev_crop, prev_conf):
         """Ảnh mới tốt hơn nếu lớn hơn rõ rệt, hoặc gần bằng nhưng tin cậy cao hơn."""
@@ -177,9 +222,60 @@ class PlateVoteTracker:
         if not candidates:
             candidates = list(votes.keys())
 
-        best_text = max(candidates, key=lambda k: sum(votes[k]) * (len(k.replace("-", "")) ** 0.5))
+        # Điểm mỗi chuỗi = tổng độ tin cậy × √(số ký tự). OCR hay đọc lệch 1–2 ký tự giữa các frame
+        # (2826-3392 / 2896-3382 ...) làm phiếu của biển ĐÚNG bị chia nhỏ -> gộp điểm các chuỗi gần giống
+        # (khoảng cách sửa ≤ 2) rồi mới so; trong nhóm thắng, chuỗi có điểm riêng cao nhất là kết quả.
+        score = {k: sum(votes[k]) * (len(k.replace("-", "")) ** 0.5) for k in candidates}
+        near = {k: [k2 for k2 in candidates if _edit_distance(k, k2) <= 2] for k in candidates}
+        group = {k: sum(score[k2] for k2 in near[k]) for k in candidates}
+        center = max(candidates, key=lambda k: (group[k], score[k]))
+        best_text = max(near[center], key=lambda k: score[k])   # chuỗi được đọc nhiều / chắc nhất trong nhóm thắng
         crop = t["crops"].get(best_text, (None, 0.0))[0]
         return best_text, crop if crop is not None else t["best_crop"]
+
+
+def _edit_distance(a, b):
+    """Khoảng cách Levenshtein giữa 2 chuỗi biển số (bỏ dấu '-')."""
+    a, b = a.replace("-", ""), b.replace("-", "")
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _plate_fit(vbox, pbox):
+    """
+    Biển số `pbox` khớp với xe `vbox` tới mức nào (càng nhỏ càng khớp), None nếu không thể là biển của xe này.
+    Biển phải nằm TRONG khung xe theo chiều ngang và ở phần dưới xe (từ 30% chiều cao trở xuống);
+    điểm = lệch khỏi giữa xe theo chiều ngang + lệch khỏi vị trí biển thường gặp (~80% chiều cao), chuẩn hoá theo cỡ xe.
+    """
+    vx1, vy1, vx2, vy2 = vbox
+    w, h = max(vx2 - vx1, 1), max(vy2 - vy1, 1)
+    px, py = (pbox[0] + pbox[2]) / 2.0, (pbox[1] + pbox[3]) / 2.0
+    if not (vx1 <= px <= vx2 and vy1 + 0.30 * h <= py <= vy2 + 0.05 * h):
+        return None
+    return abs(px - (vx1 + vx2) / 2.0) / w + abs(py - (vy1 + 0.80 * h)) / h
+
+
+def plate_owned_by(vbox, pbox, all_boxes, margin=0.05):
+    """
+    Điểm khớp nếu biển `pbox` thuộc về xe `vbox`, None nếu không.
+    Xe chạy sát / chồng khung (VD xe máy ngay sau đuôi ô tô): biển của xe kia nằm lọt trong khung xe này ->
+    biển chỉ được giao cho xe KHỚP NHẤT trong số mọi xe đang có trên khung hình.
+    """
+    mine = _plate_fit(vbox, pbox)
+    if mine is None:
+        return None
+    for ob in all_boxes or ():
+        if tuple(ob) == tuple(vbox):
+            continue
+        other = _plate_fit(ob, pbox)
+        if other is not None and other + margin < mine:
+            return None
+    return mine
 
 
 class ViolationSidebar:
@@ -202,14 +298,20 @@ class ViolationSidebar:
         self.live_recognized_plates = []
         self.violations_history = []
         self.recorded_violation_ids = set()   # {(track_id, kind)}
+        self._all_boxes = []                  # khung mọi xe ở frame hiện tại (để xét biển thuộc xe nào)
 
     # ─────────────────────── CẬP NHẬT BIỂN SỐ ───────────────────────
 
-    def update_plates(self, vehicle_boxes, plate_boxes, frame, frame_idx=0, orig_frame=None):
+    def update_plates(self, vehicle_boxes, plate_boxes, frame, frame_idx=0, orig_frame=None, all_vehicle_boxes=None):
         """
         Nhận diện biển số 2 lượt kết hợp phóng to và biểu quyết theo nd_bien.py.
         Hỗ trợ trích xuất crop trực tiếp từ orig_frame (4K) để đạt độ nét tối đa.
+        all_vehicle_boxes: MỌI xe trên khung hình (kể cả xe không xét) -> biển chỉ giao cho xe khớp nhất (plate_owned_by).
         """
+        if all_vehicle_boxes is not None and len(all_vehicle_boxes) > 0:
+            self._all_boxes = [tuple(map(int, b.xyxy[0].tolist())) for b in all_vehicle_boxes]
+        else:
+            self._all_boxes = []
         if vehicle_boxes is None or len(vehicle_boxes) == 0:
             return
 
@@ -238,92 +340,33 @@ class ViolationSidebar:
             found_crop = None
             found_conf = 0.0
 
-            # --- LƯỢT 1: Tìm biển số từ plate_boxes toàn frame ---
+            vbox = (vx1, vy1, vx2, vy2)
+            src = orig_frame if orig_frame is not None else frame
+            sx_, sy_ = (scale_x, scale_y) if orig_frame is not None else (1.0, 1.0)
+            sh_, sw_ = src.shape[:2]
+
+            # --- LƯỢT 1: biển số tìm trên toàn frame -> chỉ nhận biển THUỘC xe này (khớp nhất trong mọi xe) ---
             if plate_boxes is not None and len(plate_boxes) > 0:
+                best = None
                 for p_box in plate_boxes:
-                    px1, py1, px2, py2 = map(int, p_box.xyxy[0].tolist())
-                    p_conf = float(p_box.conf[0])
-                    p_cx = (px1 + px2) // 2
-                    p_cy = (py1 + py2) // 2
+                    pb = tuple(map(int, p_box.xyxy[0].tolist()))
+                    fit = plate_owned_by(vbox, pb, self._all_boxes)
+                    if fit is not None and (best is None or fit < best[0]):
+                        best = (fit, pb, float(p_box.conf[0]))
+                if best is not None:
+                    _, (px1, py1, px2, py2), p_conf = best
+                    pad = 4
+                    cpy1, cpy2 = max(0, int((py1 - pad) * sy_)), min(sh_, int((py2 + pad) * sy_))
+                    cpx1, cpx2 = max(0, int((px1 - pad) * sx_)), min(sw_, int((px2 + pad) * sx_))
+                    if cpy2 > cpy1 and cpx2 > cpx1:
+                        found_crop = src[cpy1:cpy2, cpx1:cpx2].copy()
+                        found_conf = p_conf
 
-                    if (vx1 - 15) <= p_cx <= (vx2 + 15) and (vy1 - 15) <= p_cy <= (vy2 + 15):
-                        pad = 4
-                        if orig_frame is not None:
-                            cpy1 = max(0, int((py1 - pad) * scale_y))
-                            cpy2 = min(h_orig, int((py2 + pad) * scale_y))
-                            cpx1 = max(0, int((px1 - pad) * scale_x))
-                            cpx2 = min(w_orig, int((px2 + pad) * scale_x))
-                            if cpy2 > cpy1 and cpx2 > cpx1:
-                                found_crop = orig_frame[cpy1:cpy2, cpx1:cpx2].copy()
-                                found_conf = p_conf
-                                break
-                        else:
-                            cpy1 = max(0, py1 - pad)
-                            cpy2 = min(h, py2 + pad)
-                            cpx1 = max(0, px1 - pad)
-                            cpx2 = min(w, px2 + pad)
-                            if cpy2 > cpy1 and cpx2 > cpx1:
-                                found_crop = frame[cpy1:cpy2, cpx1:cpx2].copy()
-                                found_conf = p_conf
-                                break
-
-            # --- LƯỢT 2: Quét biển số trên vùng crop xe ---
-            if orig_frame is not None:
-                sub_y0 = max(0, int((vy1 + 0.30 * car_h) * scale_y))
-                sub_y1 = min(h_orig, int(vy2 * scale_y))
-                pad_x = int(car_w * 0.08 * scale_x)
-                sub_x0 = max(0, int(vx1 * scale_x) - pad_x)
-                sub_x1 = min(w_orig, int(vx2 * scale_x) + pad_x)
-                sub_car = orig_frame[sub_y0:sub_y1, sub_x0:sub_x1]
-
-                if sub_car.size > 0:
-                    try:
-                        lp_res = as_results(lp_yolo_model.predict(sub_car, conf=0.14, verbose=False, **INFER_KW))
-                        lp_boxes = lp_res[0].boxes if lp_res else None
-                        if lp_boxes is not None and len(lp_boxes) > 0:
-                            best_b = lp_boxes[int(lp_boxes.conf.argmax())]
-                            bx1, by1, bx2, by2 = map(int, best_b.xyxy[0].tolist())
-                            bx1 = max(0, bx1 - 4)
-                            by1 = max(0, by1 - 4)
-                            bx2 = min(sub_car.shape[1], bx2 + 4)
-                            by2 = min(sub_car.shape[0], by2 + 4)
-                            crop_sub = sub_car[by1:by2, bx1:bx2].copy()
-                            conf_sub = float(best_b.conf[0])
-
-                            if found_crop is None or conf_sub > found_conf:
-                                found_crop = crop_sub
-                                found_conf = conf_sub
-                    except Exception:
-                        pass
-            else:
-                sub_y0 = max(0, int(vy1 + 0.30 * car_h))
-                sub_y1 = min(h, vy2)
-                pad_x = int(car_w * 0.08)
-                sub_x0 = max(0, vx1 - pad_x)
-                sub_x1 = min(w, vx2 + pad_x)
-                sub_car = frame[sub_y0:sub_y1, sub_x0:sub_x1]
-
-                if sub_car.size > 0:
-                    try:
-                        upscale = 2.5
-                        sub_big = cv2.resize(sub_car, None, fx=upscale, fy=upscale, interpolation=cv2.INTER_LINEAR)
-                        lp_res = as_results(lp_yolo_model.predict(sub_big, conf=0.14, verbose=False, **INFER_KW))
-                        lp_boxes = lp_res[0].boxes if lp_res else None
-                        if lp_boxes is not None and len(lp_boxes) > 0:
-                            best_b = lp_boxes[int(lp_boxes.conf.argmax())]
-                            bx1, by1, bx2, by2 = map(int, (best_b.xyxy[0] / upscale).tolist())
-                            bx1 = max(0, bx1 - 2)
-                            by1 = max(0, by1 - 2)
-                            bx2 = min(sub_car.shape[1], bx2 + 2)
-                            by2 = min(sub_car.shape[0], by2 + 2)
-                            crop_sub = sub_car[by1:by2, bx1:bx2].copy()
-                            conf_sub = float(best_b.conf[0])
-
-                            if found_crop is None or conf_sub > found_conf:
-                                found_crop = crop_sub
-                                found_conf = conf_sub
-                    except Exception:
-                        pass
+            # --- LƯỢT 2: quét lại riêng vùng đuôi xe (ảnh gốc nét hơn) -> cũng chỉ nhận biển thuộc xe này ---
+            crop_sub, conf_sub = self._search_rear(src, vbox, sx_, sy_, top=0.30, conf=0.14,
+                                                   upscale=1.0 if orig_frame is not None else 2.5)
+            if crop_sub is not None and (found_crop is None or conf_sub > found_conf):
+                found_crop, found_conf = crop_sub, conf_sub
 
             if found_crop is not None and found_crop.size > 0:
                 plate_text, ocr_conf, _ = read_plate_details(found_crop, conf_thresh=0.10)
@@ -348,6 +391,67 @@ class ViolationSidebar:
                         best_text,
                     )
                     self._update_live_recognized(track_id, cls_name, best_crop, best_text, frame_idx)
+
+    def _search_rear(self, src, vbox, sx, sy, top=0.30, conf=0.14, upscale=1.0, pad=4):
+        """
+        Chạy lại mô hình biển số trên riêng vùng đuôi xe `vbox` (toạ độ khung 1280×720) của ảnh `src`
+        (sx, sy: tỉ lệ src / khung 1280×720). Vùng cắt có thể dính biển của xe sát bên -> mỗi biển tìm được
+        được đổi về toạ độ khung hình và chỉ nhận nếu THUỘC xe này (plate_owned_by); chọn biển khớp nhất.
+        Trả về (ảnh biển, độ tin cậy) hoặc (None, 0.0).
+        """
+        vx1, vy1, vx2, vy2 = vbox
+        cw, ch = vx2 - vx1, vy2 - vy1
+        sh, sw = src.shape[:2]
+        sub_y0 = max(0, int((vy1 + top * ch) * sy))
+        sub_y1 = min(sh, int(vy2 * sy))
+        pad_x = int(cw * 0.08 * sx)
+        sub_x0 = max(0, int(vx1 * sx) - pad_x)
+        sub_x1 = min(sw, int(vx2 * sx) + pad_x)
+        sub = src[sub_y0:sub_y1, sub_x0:sub_x1]
+        if sub.size == 0:
+            return None, 0.0
+        try:
+            inp = sub if upscale == 1.0 else cv2.resize(sub, None, fx=upscale, fy=upscale, interpolation=cv2.INTER_LINEAR)
+            res = as_results(lp_yolo_model.predict(inp, conf=conf, verbose=False, **INFER_KW))
+            boxes = res[0].boxes if res else None
+        except Exception:
+            return None, 0.0
+        if boxes is None or len(boxes) == 0:
+            return None, 0.0
+        best = None
+        for b in boxes:
+            bx1, by1, bx2, by2 = (float(v) / upscale for v in b.xyxy[0].tolist())
+            # toạ độ biển trên khung 1280×720 để so với khung các xe
+            fb = ((bx1 + sub_x0) / sx, (by1 + sub_y0) / sy, (bx2 + sub_x0) / sx, (by2 + sub_y0) / sy)
+            fit = plate_owned_by(vbox, fb, self._all_boxes)
+            if fit is not None and (best is None or fit < best[0]):
+                best = (fit, (bx1, by1, bx2, by2), float(b.conf[0]))
+        if best is None:
+            return None, 0.0
+        _, (bx1, by1, bx2, by2), c = best
+        p = pad if upscale == 1.0 else max(1, pad // 2)
+        bx1, by1 = max(0, int(bx1) - p), max(0, int(by1) - p)
+        bx2, by2 = min(sub.shape[1], int(bx2) + p), min(sub.shape[0], int(by2) + p)
+        if bx2 <= bx1 or by2 <= by1:
+            return None, 0.0
+        return sub[by1:by2, bx1:bx2].copy(), c
+
+    def relink_plates(self, old_tid, new_tid):
+        """Xe đang theo dõi quỹ đạo đổi ID (bị che rồi hiện lại): chuyển phiếu biển số sang ID mới."""
+        self.vote_tracker.transfer(old_tid, new_tid)
+        if old_tid in self.vehicle_plates and new_tid not in self.vehicle_plates:
+            self.vehicle_plates[new_tid] = self.vehicle_plates.pop(old_tid)
+
+    def relink_violation(self, old_tid, new_tid, kind):
+        """
+        Cùng một xe bị đổi mã ID (ByteTrack mất dấu rồi gán ID mới): chuyển vi phạm đã ghi của ID cũ sang ID mới
+        -> biển số / ảnh biển tiếp tục cập nhật theo bình chọn của ID mới, và không ghi trùng vi phạm.
+        """
+        self.recorded_violation_ids.add((new_tid, kind))
+        for item in self.violations_history:
+            if item["track_id"] == old_tid and item.get("kind") == kind:
+                item["track_id"] = new_tid
+                item["plate_updated"] = True
 
     def refresh_violation_plates(self):
         """
@@ -385,12 +489,14 @@ class ViolationSidebar:
             self.live_recognized_plates.pop()
 
     def check_violations(self, violation_tracker, frame, frame_idx, orig_frame=None):
-        """Ghi các xe vượt đèn đỏ mà thuật toán quỹ đạo vừa kết luận."""
+        """Ghi các xe vượt đèn đỏ mà thuật toán quỹ đạo vừa kết luận.
+        Ngoài ảnh biển số, chụp thêm ảnh cận cảnh xe + người lái ngay lúc kết luận (subject_crop)."""
         for track_id, v_info in violation_tracker.vehicles.items():
-            if v_info.get("status") == "VIOLATION":
+            if v_info.get("status") == "VIOLATION" and (track_id, "RED_LIGHT") not in self.recorded_violation_ids:
                 self.record_violation(
                     track_id, v_info.get("class_name", "xe"), v_info.get("reason", "Vuot den do"),
                     v_info.get("bbox"), frame, frame_idx, orig_frame=orig_frame, kind="RED_LIGHT",
+                    subject_crop=make_vehicle_crop(frame, v_info.get("bbox"), orig_frame=orig_frame),
                 )
 
     def record_violation(self, track_id, cls_name, reason, v_bbox, frame, frame_idx, orig_frame=None, kind="RED_LIGHT",
@@ -439,19 +545,9 @@ class ViolationSidebar:
 
             if sub_y2 > sub_y1 and sub_x2 > sub_x1:
                 sub_car = source_img[sub_y1:sub_y2, sub_x1:sub_x2]
-                try:
-                    lp_res = as_results(lp_yolo_model.predict(sub_car, conf=0.10, verbose=False, **INFER_KW))
-                    lp_boxes = lp_res[0].boxes if lp_res else None
-                    if lp_boxes is not None and len(lp_boxes) > 0:
-                        best_b = lp_boxes[int(lp_boxes.conf.argmax())]
-                        pbx1, pby1, pbx2, pby2 = map(int, best_b.xyxy[0].tolist())
-                        pbx1 = max(0, pbx1 - 4)
-                        pby1 = max(0, pby1 - 4)
-                        pbx2 = min(sub_car.shape[1], pbx2 + 4)
-                        pby2 = min(sub_car.shape[0], pby2 + 4)
-                        plate_crop = sub_car[pby1:pby2, pbx1:pbx2].copy()
-                except Exception:
-                    pass
+                # Chỉ nhận biển THUỘC xe này (vùng đuôi xe có thể dính biển của xe sát bên)
+                sx_, sy_ = (scale_x, scale_y) if orig_frame is not None else (1.0, 1.0)
+                plate_crop, _ = self._search_rear(source_img, tuple(map(int, v_bbox)), sx_, sy_, top=0.35, conf=0.10)
                 if plate_crop is None:
                     plate_crop = sub_car.copy()
 
@@ -538,67 +634,101 @@ class ViolationSidebar:
 
     # ─────────────────── THẺ HỒ SƠ ───────────────────
 
+    CARD_SLOTS = 2   # số ô vi phạm cố định trên thanh bên
+    LIVE_SLOTS = 2   # số ô "nhận diện biển số liên tục" cố định
+    LIVE_CARD_H = 58
+
     def _render_cards(self, canvas, sx, ex, num_violations, h, frame_idx):
         """
-        Khu vực thẻ, bố cục thích ứng theo số vi phạm (luôn chừa chỗ cho nhật ký):
-        - 0 vi phạm: 1 thẻ chờ
-        - 1–2 vi phạm: 2 thẻ
-        - 3–5 vi phạm: 3 thẻ thấp hơn
-        - 6+ vi phạm: 2 thẻ mới nhất, phần còn lại xem trong nhật ký
+        Khu vực thẻ, chiều cao cố định -> nhật ký bên dưới không xê dịch:
+        1. Vi phạm: luôn đúng CARD_SLOTS (2) ô, chỉ xe VI PHẠM (ảnh biển số crop + ảnh cận cảnh + lỗi),
+           mới nhất ở trên; có vi phạm mới thì thẻ cũ nhất bị đẩy ra (vẫn còn trong nhật ký); ô trống -> thẻ chờ.
+           Biển số / ảnh biển tự cập nhật theo kết quả bình chọn mới nhất (refresh_violation_plates).
+        2. Nhận diện biển số liên tục: LIVE_SLOTS (2) ô, 2 xe vừa đọc được biển gần nhất (mọi xe trong làn giám sát),
+           cập nhật mỗi khung hình.
         Trả về y cuối cùng của khu vực thẻ.
         """
         card_y_start = 68
         margin = 12
         card_gap = 8
-        log_min_h = 200
-        available_h = h - card_y_start - log_min_h - 12
-
-        if num_violations == 0:
-            card_slots, card_h = 1, min(108, available_h)
-        elif num_violations <= 2:
-            card_slots, card_h = min(2, self.max_cards), min(108, (available_h - card_gap) // 2)
-        elif num_violations <= 5:
-            card_slots, card_h = min(3, self.max_cards), min(96, (available_h - 2 * card_gap) // 3)
-        else:
-            card_slots, card_h = 2, min(104, (available_h - card_gap) // 2)
-        card_h = max(card_h, 88)
-
-        # Vi phạm ưu tiên, còn chỗ thì thêm xe vừa đọc được biển số
-        cards = []
-        for item in self.violations_history[:card_slots]:
-            c = item.copy(); c["is_violation"] = True; cards.append(c)
-        violation_tids = {v["track_id"] for v in self.violations_history}
-        for item in self.live_recognized_plates:
-            if len(cards) >= card_slots:
-                break
-            if item["track_id"] not in violation_tids:
-                c = item.copy(); c["is_violation"] = False; cards.append(c)
-
-        if not cards:
-            self._render_standby(canvas, sx, ex, card_y_start, 88)
-            return card_y_start + 88 + card_gap
+        log_min_h = 170
+        slots = self.CARD_SLOTS
+        live_block = 26 + self.LIVE_SLOTS * (self.LIVE_CARD_H + card_gap)
+        available_h = h - card_y_start - log_min_h - live_block - 12
+        card_h = max(84, min(100, (available_h - (slots - 1) * card_gap - 20) // slots))
 
         curr_y = card_y_start
-        for item in cards[:card_slots]:
-            self._render_one_card(canvas, sx, ex, item, curr_y, card_h, margin, frame_idx)
+        for i in range(slots):
+            if i < num_violations:
+                item = self.violations_history[i].copy()   # violations_history: mới nhất ở đầu
+                item["is_violation"] = True
+                self._render_one_card(canvas, sx, ex, item, curr_y, card_h, margin, frame_idx)
+            else:
+                self._render_standby(canvas, sx, ex, curr_y, card_h,
+                                     sub="Chưa có xe vi phạm" if i == 0 else "Chờ vi phạm tiếp theo")
             curr_y += card_h + card_gap
 
-        hidden = num_violations - card_slots
+        hidden = num_violations - slots
         if hidden > 0:
             self._text.add(sx + margin + 4, curr_y + 12, f"+{hidden} vi phạm khác trong nhật ký", C_T3, 12)
-            curr_y += 20
+        curr_y += 20   # luôn chừa dòng này -> nhật ký không nhảy khi vi phạm thứ 3 xuất hiện
 
-        return curr_y
+        return self._render_live_plates(canvas, sx, ex, curr_y, margin, card_gap)
 
-    def _render_standby(self, canvas, sx, ex, y_start, card_h):
-        """Thẻ chờ khi chưa có xe nào được ghi nhận."""
+    def _render_live_plates(self, canvas, sx, ex, y, margin, gap):
+        """Vùng 'Nhận diện biển số': LIVE_SLOTS ô, xe vừa đọc được biển gần nhất ở trên, cập nhật liên tục."""
+        T = self._text
+        cv2.line(canvas, (sx, y), (ex, y), C_LINE, 1)
+        _dot(canvas, sx + margin + 7, y + 15, C_OK)
+        T.add(sx + margin + 16, y + 20, "Nhận diện biển số", C_T1, 13, "sans-medium")
+        T.add(ex - margin - 4, y + 20, "liên tục", C_T3, 12, align="right")
+        y += 30
+        items = self.live_recognized_plates[:self.LIVE_SLOTS]
+        for i in range(self.LIVE_SLOTS):
+            x1, x2, y1, y2 = sx + margin, ex - margin, y, y + self.LIVE_CARD_H
+            _draw_rounded_rect(canvas, (x1, y1), (x2, y2), C_LINE, r=8, fill=C_CARD)
+            if i < len(items):
+                it = items[i]
+                pad = 9
+                area_w, area_h = 84, self.LIVE_CARD_H - 2 * pad
+                px, py = x1 + pad, y1 + pad
+                crop = it.get("plate_crop")
+                if crop is not None and crop.size > 0:
+                    ph, pw = crop.shape[:2]
+                    s = min(area_w / float(pw), area_h / float(ph))
+                    iw, ih = max(1, int(round(pw * s))), max(1, int(round(ph * s)))
+                    oy = py + (area_h - ih) // 2
+                    try:
+                        interp = cv2.INTER_AREA if iw < pw else cv2.INTER_LANCZOS4
+                        canvas[oy:oy + ih, px:px + iw] = cv2.resize(crop, (iw, ih), interpolation=interp)
+                    except Exception:
+                        cv2.rectangle(canvas, (px, oy), (px + iw, oy + ih), C_RAISED, -1)
+                    cv2.rectangle(canvas, (px, oy), (px + iw, oy + ih), C_LINE, 1)
+                col_x = px + area_w + 14
+                col_r = x2 - pad
+                T.add(col_x, y1 + 26, T.fit(it.get("plate_text") or "—", col_r - col_x, 17, "mono-medium"),
+                      C_T1, 17, "mono-medium")
+                t = it.get("frame_idx", 0) / self.fps
+                time_txt = f"{int(t // 60):02d}:{t % 60:04.1f}"
+                meta = f"{_vehicle_vi(it.get('cls_name'))} · ID {it.get('track_id', 0)}"
+                T.add(col_r, y1 + 46, time_txt, C_T3, 12, "mono", align="right")
+                T.add(col_x, y1 + 46, T.fit(meta, col_r - col_x - T.width(time_txt, 12, "mono") - 10, 12), C_T3, 12)
+            else:
+                msg = "Đang chờ biển số"
+                T.add((x1 + x2) // 2 + T.width(msg, 12) // 2, y1 + self.LIVE_CARD_H // 2 + 4, msg, C_T3, 12,
+                      align="right")
+            y += self.LIVE_CARD_H + gap
+        return y
+
+    def _render_standby(self, canvas, sx, ex, y_start, card_h, sub="Chưa có xe vi phạm"):
+        """Thẻ chờ cho ô chưa có vi phạm."""
         x1, x2 = sx + 12, ex - 12
         _draw_rounded_rect(canvas, (x1, y_start), (x2, y_start + card_h), C_LINE, r=10, fill=C_CARD)
         cx = (x1 + x2) // 2
-        self._text.add(cx + self._text.width("Đang quan sát", 13, "sans-medium") // 2, y_start + 40,
+        mid = y_start + card_h // 2
+        self._text.add(cx + self._text.width("Đang quan sát", 13, "sans-medium") // 2, mid - 2,
                        "Đang quan sát", C_T2, 13, "sans-medium", align="right")
-        self._text.add(cx + self._text.width("Chưa có xe vi phạm", 12) // 2, y_start + 60,
-                       "Chưa có xe vi phạm", C_T3, 12, align="right")
+        self._text.add(cx + self._text.width(sub, 12) // 2, mid + 18, sub, C_T3, 12, align="right")
 
     def _render_one_card(self, canvas, sx, ex, item, cy1, card_h, margin, frame_idx):
         """Một thẻ: ảnh người vi phạm (lỗi mũ) + ảnh biển số + lỗi, biển số, loại xe, thời điểm."""
@@ -614,12 +744,13 @@ class ViolationSidebar:
 
         x = cx1 + pad
 
-        # Ảnh cận cảnh người vi phạm (lỗi không đội mũ): lấp đầy khung, giữ phần đầu
+        # Ảnh cận cảnh: người không đội mũ (giữ phần đầu) hoặc xe + người lái vượt đèn đỏ (giữ giữa xe)
         subject = item.get("subject_crop")
         has_subject = is_vio and subject is not None and subject.size > 0
         if has_subject:
             sub_w = 64
-            _paste_cover(canvas, subject, x, top, sub_w, content_h, anchor_y=0.25)
+            anchor = 0.25 if item.get("kind") == "NO_HELMET" else 0.45
+            _paste_cover(canvas, subject, x, top, sub_w, content_h, anchor_y=anchor)
             cv2.rectangle(canvas, (x, top), (x + sub_w, top + content_h), C_LINE, 1)
             x += sub_w + 8
 

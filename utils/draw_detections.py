@@ -33,8 +33,13 @@ def _belongs_to_vehicle(cx, cy, vehicle_boxes, margin):
     return False
 
 
+SHOW_BOX_TEXT = False   # True: vẽ nhãn chữ (tên lớp + độ tin cậy) trên khung; False: chỉ vẽ khung màu
+
+
 def _draw_labeled(frame, x1, y1, x2, y2, text, color, font_scale=0.3, pad=3, thickness=1, label_bg=False):
     cv2.rectangle(frame, (x1, y1), (x2, y2), color, thickness)
+    if not SHOW_BOX_TEXT:
+        return
     org = (x1, max(y1 - pad, 10))
     if label_bg:
         # Nền tối sau chữ: nhãn đọc được cả trên nền trời sáng / cây cối
