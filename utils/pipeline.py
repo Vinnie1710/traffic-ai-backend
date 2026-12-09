@@ -101,6 +101,7 @@ class TrafficPipeline:
         from models.traffic_light import detect_traffic_light
         from models.license_plate import detect_license_plate
         from models.vehicle import detect_vehicle
+        from utils.plate_reader import PlateReader
         from utils.traffic_violation import TrafficViolationTracker
         from utils.violation_sidebar import ViolationSidebar
 
@@ -112,7 +113,8 @@ class TrafficPipeline:
         self.stride = frame_stride(video_fps)
         self.fps = fps = video_fps / self.stride
         self.width, self.height = PROCESS_SIZE
-        self.sidebar = ViolationSidebar(sidebar_width=SIDEBAR_WIDTH, height=self.height, fps=fps)
+        self.plates = PlateReader(fps)                           # biển số bình chọn của từng xe
+        self.sidebar = ViolationSidebar(self.plates, sidebar_width=SIDEBAR_WIDTH, height=self.height, fps=fps)
         # Vượt đèn đỏ: hướng đi = vùng ra xe đi vào; qua vạch khi đỏ rồi đứng yên 5 s = dừng sai vạch
         self.tracker = TrafficViolationTracker(fps=fps, zones=zones, frame_size=PROCESS_SIZE, observe_seconds=5.0)
         self.stats = {k: {"detections": 0, "conf_sum": 0.0} for k in MODEL_INFO}
@@ -156,15 +158,15 @@ class TrafficPipeline:
             traffic_light_boxes=light.boxes, light_names=light.names,
         )
         rec_boxes = self.tracker.get_recognized_boxes(vehicle.boxes)
-        self.sidebar.update_plates(rec_boxes, plate.boxes, frame, frame_idx, orig_frame=orig_frame,
-                                   all_vehicle_boxes=vehicle.boxes)
+        self.plates.update(rec_boxes, plate.boxes, frame, frame_idx, orig_frame=orig_frame,
+                           all_vehicle_boxes=vehicle.boxes)
         self.sidebar.refresh_violation_plates()   # vi phạm đã ghi: thay bằng biển số bình chọn mới nhất
         prev_count = len(self.sidebar.violations_history)
         self.sidebar.check_violations(self.tracker, frame, frame_idx, orig_frame=orig_frame)
 
         new_items = self.sidebar.violations_history[: len(self.sidebar.violations_history) - prev_count]
         if frame_idx % self._forget_every == 0:
-            self.sidebar.forget(self.tracker.forget_stale(frame_idx))
+            self.plates.forget(self.tracker.forget_stale(frame_idx), keep=self.sidebar.recorded_violation_ids)
         evidence_frame = frame.copy() if new_items else None     # ảnh bằng chứng: trước khi vẽ HUD / khung
 
         # Vẽ: các vùng (màu theo đèn), khung xe + HUD -> khung đèn giao thông

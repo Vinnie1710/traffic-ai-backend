@@ -369,42 +369,33 @@ class TrafficViolationTracker:
 
     def _draw_hud(self, frame, frame_idx):
         """Bảng thống kê góc trên bên phải: đang theo dõi / vượt đèn đỏ / rẽ hợp lệ."""
+        from utils.draw_style import C_BG, C_LINE_HUD, C_OK, C_SIGNAL, C_T1, C_T2, C_T3, dot, rounded_rect
         from utils.text_render import TextLayer
-
-        w = frame.shape[1]
-        c_t1, c_t2, c_t3 = (243, 239, 237), (179, 168, 164), (143, 130, 125)
-        c_line, c_signal, c_ok = (48, 44, 41), (77, 72, 229), (138, 195, 76)
 
         observing = sum(1 for v in self.vehicles.values()
                         if v["status"] == VehicleStatus.OBSERVING and frame_idx - v["last_frame"] <= 5)
         rows = [
-            ("Đã qua vạch, chờ vào vùng ra", str(observing), c_t3),
-            ("Vượt đèn đỏ", str(self.violation_count), c_signal),
+            ("Đã qua vạch, chờ vào vùng ra", str(observing), C_T3),
+            ("Vượt đèn đỏ", str(self.violation_count), C_SIGNAL),
             (f"Rẽ hợp lệ (phải {self.legitimate_right_count}, trái {self.legitimate_left_count})",
-             str(self.legitimate_turn_count), c_ok),
+             str(self.legitimate_turn_count), C_OK),
         ]
 
-        pad, row_h, head_h, panel_w, r = 14, 24, 36, 280, 10
-        px2, py1 = w - 16, 16
+        pad, row_h, head_h, panel_w = 14, 24, 36, 280
+        px2, py1 = frame.shape[1] - 16, 16
         px1, py2 = px2 - panel_w, py1 + head_h + row_h * len(rows) + 8
 
-        roi = frame[py1:py2, px1:px2]
-        cv2.addWeighted(np.full_like(roi, (13, 9, 8)), 0.86, roi, 0.14, 0, roi)
-        for (cx, cy), ang in (((px1 + r, py1 + r), 180), ((px2 - r, py1 + r), 270),
-                              ((px1 + r, py2 - r), 90), ((px2 - r, py2 - r), 0)):
-            cv2.ellipse(frame, (cx, cy), (r, r), ang, 0, 90, c_line, 1, cv2.LINE_AA)
-        cv2.line(frame, (px1 + r, py1), (px2 - r, py1), c_line, 1)
-        cv2.line(frame, (px1 + r, py2), (px2 - r, py2), c_line, 1)
-        cv2.line(frame, (px1, py1 + r), (px1, py2 - r), c_line, 1)
-        cv2.line(frame, (px2, py1 + r), (px2, py2 - r), c_line, 1)
+        roi = frame[py1:py2, px1:px2]                    # nền tối bán trong suốt
+        cv2.addWeighted(np.full_like(roi, C_BG), 0.86, roi, 0.14, 0, roi)
+        rounded_rect(frame, (px1, py1), (px2, py2), C_LINE_HUD, r=10)
 
         T = TextLayer()
-        T.add(px1 + pad, py1 + 23, "Giám sát vượt đèn", c_t1, 13, "sans-medium")
-        T.add(px2 - pad, py1 + 23, f"ngưỡng dừng {self.observe_seconds:g} s", c_t3, 12, align="right")
-        cv2.line(frame, (px1 + pad, py1 + head_h - 2), (px2 - pad, py1 + head_h - 2), c_line, 1)
+        T.add(px1 + pad, py1 + 23, "Giám sát vượt đèn", C_T1, 13, "sans-medium")
+        T.add(px2 - pad, py1 + 23, f"ngưỡng dừng {self.observe_seconds:g} s", C_T3, 12, align="right")
+        cv2.line(frame, (px1 + pad, py1 + head_h - 2), (px2 - pad, py1 + head_h - 2), C_LINE_HUD, 1)
         for i, (label, value, color) in enumerate(rows):
             base = py1 + head_h + 17 + i * row_h
-            cv2.circle(frame, (px1 + pad + 3, base - 4), 3, color, -1, cv2.LINE_AA)
-            T.add(px1 + pad + 14, base, label, c_t2, 12)
-            T.add(px2 - pad, base, value, c_t1, 13, "mono", align="right")
+            dot(frame, px1 + pad + 3, base - 4, color)
+            T.add(px1 + pad + 14, base, label, C_T2, 12)
+            T.add(px2 - pad, base, value, C_T1, 13, "mono", align="right")
         T.flush(frame, px1, px2 + 1)
