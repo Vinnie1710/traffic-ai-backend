@@ -5,6 +5,11 @@ import re
 import sys
 import tempfile
 
+# NumPy (OpenBLAS) mặc định cấp sẵn bộ đệm cho MỖI luồng CPU ngay khi import: máy 20 luồng mất ~620 MB bộ nhớ cho mỗi
+# tiến trình, dù hệ thống không dùng phép tính ma trận lớn nào của NumPy (YOLO / OCR chạy trên PyTorch). 1 luồng: ~9 MB.
+# Phải đặt TRƯỚC khi import numpy / cv2; tiến trình con (chế độ reload) thừa hưởng biến môi trường này.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 # Log có emoji / tiếng Việt: console không dùng UTF-8 (ghi log ra file, cmd cp1252) thì in '?' thay cho ký tự
 # không hiển thị được, thay vì lỗi UnicodeEncodeError làm dừng server.
 for _stream in (sys.stdout, sys.stderr):
@@ -16,6 +21,16 @@ for _stream in (sys.stdout, sys.stderr):
 _TMP_DIR = os.getenv("UPLOAD_TMP_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "tmp")
 os.makedirs(_TMP_DIR, exist_ok=True)
 tempfile.tempdir = _TMP_DIR
+
+if __name__ == "__main__":
+    # Chạy `python server.py`: tiến trình này CHỈ khởi động uvicorn; uvicorn tự nạp ứng dụng ("server:app") ở dưới.
+    # Đặt ở đây (trước phần nạp ứng dụng) để không khởi tạo CSDL / nạp thư viện 2 lần, và ở chế độ reload tiến trình
+    # theo dõi file không phải giữ cả ứng dụng trong bộ nhớ.
+    # Mặc định tự khởi động lại khi sửa code (.py). Khởi động lại giữa chừng làm hỏng lần phân tích video đang chạy
+    # -> cần phân tích video dài mà không bị gián đoạn thì chạy: python server.py --no-reload
+    import uvicorn
+    uvicorn.run("server:app", host="0.0.0.0", port=8000, reload="--no-reload" not in sys.argv)
+    raise SystemExit(0)
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -128,11 +143,3 @@ app.include_router(analyze_router)
 app.include_router(users_router)
 # Trạng thái hệ thống / thông báo: đăng nhập (khai báo trong router)
 app.include_router(system_router)
-
-
-if __name__ == "__main__":
-    import uvicorn
-    # Khởi chạy server trên cổng 8000, tự khởi động lại khi sửa code (.py).
-    # Lưu ý: khởi động lại giữa chừng làm hỏng lần phân tích video đang chạy -> cần phân tích video dài mà không
-    # bị gián đoạn thì chạy: python server.py --no-reload
-    uvicorn.run("server:app", host="0.0.0.0", port=8000, reload="--no-reload" not in sys.argv)

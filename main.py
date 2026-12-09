@@ -12,7 +12,10 @@ import sys
 import time
 from collections import Counter
 
-import cv2
+# NumPy (OpenBLAS) mặc định cấp bộ đệm cho mỗi luồng CPU khi import (~620 MB trên máy 20 luồng) — không cần (xem server.py)
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+import cv2  # noqa: E402
 
 # Bảng tổng kết có emoji / tiếng Việt: ghi ra file hoặc console không phải UTF-8 thì in '?' thay vì báo lỗi
 for _stream in (sys.stdout, sys.stderr):
