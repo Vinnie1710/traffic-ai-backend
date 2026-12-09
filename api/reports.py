@@ -61,8 +61,12 @@ def summarize(violations) -> dict:
 
 def _filters_text(filters: dict) -> str:
     labels = {"search": "Từ khoá", "violation_type": "Loại vi phạm", "location": "Địa điểm", "status": "Trạng thái",
-              "date_from": "Từ ngày", "date_to": "Đến ngày", "task_id": "Lần phân tích"}
+              "date_from": "Từ ngày", "date_to": "Đến ngày", "task_id": "Lần phân tích",
+              "excluded": "Không gồm"}
     parts = [f"{labels[k]}: {v}" for k, v in filters.items() if v not in (None, "") and k in labels]
+    only_excluded = all(k == "excluded" or v in (None, "") for k, v in filters.items())
+    if only_excluded and filters.get("excluded"):
+        return f"Tất cả hồ sơ (không gồm {filters['excluded']})"
     return "; ".join(parts) if parts else "Tất cả hồ sơ"
 
 

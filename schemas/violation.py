@@ -1,7 +1,7 @@
 # schemas/violation.py
 import datetime
 from typing import Optional, List
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ViolationResponse(BaseModel):
@@ -34,19 +34,25 @@ class ViolationResponse(BaseModel):
     confidence_vehicle: Optional[float] = None
     confidence_light: Optional[float] = None
     confidence_plate: Optional[float] = None
-    confidence_violation: Optional[float] = None
     status: str
     evidence_image: Optional[str] = None
     plate_crop_image: Optional[str] = None
-    subject_crop_image: Optional[str] = None   # ảnh cận cảnh người vi phạm (lỗi mũ)
+    subject_crop_image: Optional[str] = None   # ảnh cận cảnh xe + người lái vi phạm
     created_at: datetime.datetime
 
 
 class ViolationStatusUpdate(BaseModel):
     status: str  # 'Chưa xử lý' | 'Đã xác nhận' | 'Từ chối'
     note: Optional[str] = None
-    # Lý do từ chối có mã (VD: 'has_helmet' = người lái có đội mũ, mô hình nhận nhầm -> thành dữ liệu huấn luyện)
-    reason_code: Optional[str] = None
+
+
+class ViolationUpdate(BaseModel):
+    """Sửa thông tin hồ sơ (VD: AI đọc sai biển số). Chỉ các trường được gửi lên mới bị thay đổi."""
+    license_plate: Optional[str] = Field(None, max_length=50)
+    vehicle_type: Optional[str] = Field(None, max_length=100)
+    vehicle_color: Optional[str] = Field(None, max_length=50)
+    violation_type_id: Optional[int] = None
+    note: Optional[str] = Field(None, max_length=300)   # lý do sửa, ghi vào lịch sử
 
 
 class ViolationReviewResponse(BaseModel):
@@ -106,7 +112,6 @@ def violation_to_response(v) -> ViolationResponse:
         confidence_vehicle=v.confidence_vehicle,
         confidence_light=v.confidence_light,
         confidence_plate=v.confidence_plate,
-        confidence_violation=v.confidence_violation,
         status=v.status,
         evidence_image=v.evidence_image,
         plate_crop_image=v.plate_crop_image,

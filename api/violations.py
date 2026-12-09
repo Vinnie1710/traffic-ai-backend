@@ -7,34 +7,22 @@ from sqlalchemy.orm import Session, joinedload
 
 from database.connection import get_db
 from database.models import (
-    AnalysisTask, Location, User, Video, Violation, ViolationReview, ViolationType, VIOLATION_STATUSES,
+    STATUS_REJECTED, VIOLATION_STATUSES, AnalysisTask, Location, User, Video, Violation, ViolationReview,
+    ViolationType,
 )
 from api.deps import get_current_user, require_admin
 from api.cleanup import delete_violation
 from api.reports import build_excel, build_pdf
-from database.lookups import violation_query
+from database.lookups import violation_counts, violation_query
 from schemas.violation import (
-    ViolationResponse, ViolationStatusUpdate, ViolationReviewResponse,
+    ViolationResponse, ViolationStatusUpdate, ViolationUpdate, ViolationReviewResponse,
     ViolationTypeResponse, ViolationFilterOptions, violation_to_response,
 )
 
 router = APIRouter(prefix="/api/v1/violations", tags=["Violations"])
 
-ALL_TYPES = {"Tất cả loại vi phạm"}
-ALL_LOCATIONS = {"Tất cả nguồn", "Tất cả vị trí"}
-ALL_STATUSES = {"Tất cả trạng thái"}
-
-# Lý do từ chối có mã (frontend gửi reason_code): người lái có đội mũ, AI nhận nhầm thành "không đội mũ"
-REASON_LABELS = {"has_helmet": "Có đội mũ — mô hình nhận nhầm"}
-
-
-def _today_range():
-    start = datetime.datetime.combine(datetime.date.today(), datetime.time.min)
-    return start, start + datetime.timedelta(days=1)
-
-
 def _filtered_query(db, search, violation_type, location, status, task_id, date_from=None, date_to=None):
-    """Truy vấn hồ sơ vi phạm theo bộ lọc (dùng chung cho danh sách và xuất báo cáo)."""
+    """Truy vấn hồ sơ vi phạm theo bộ lọc (dùng chung cho danh sách và xuất báo cáo). Bỏ trống = không lọc."""
     query = (
         violation_query(db)
         .join(Violation.violation_type)
@@ -50,12 +38,12 @@ def _filtered_query(db, search, violation_type, location, status, task_id, date_
             Violation.vehicle_type.ilike(s),
             Violation.violation_code.ilike(s),
         ))
-    if violation_type and violation_type not in ALL_TYPES:
+    if violation_type:
         query = query.filter(or_(ViolationType.name == violation_type, ViolationType.code == violation_type))
-    if location and location not in ALL_LOCATIONS:
+    if location:
         s = f"%{location}%"
         query = query.filter(or_(Location.name.ilike(s), Video.original_name.ilike(s)))
-    if status and status not in ALL_STATUSES:
+    if status:
         query = query.filter(Violation.status == status)
     if task_id:
         query = query.filter(Violation.task_id == task_id)
@@ -105,16 +93,20 @@ def export_violations(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Xuất báo cáo vi phạm theo đúng bộ lọc đang chọn: Excel (đầy đủ) hoặc PDF (A4 ngang)."""
+    """Xuất báo cáo vi phạm theo đúng bộ lọc đang chọn: Excel (đầy đủ) hoặc PDF (A4 ngang).
+    Hồ sơ đã TỪ CHỐI (AI nhận nhầm, không phải vi phạm thật) luôn bị loại khỏi báo cáo."""
+    if status == STATUS_REJECTED:
+        raise HTTPException(status_code=400, detail="Hồ sơ đã từ chối không được đưa vào báo cáo xuất ra")
     items = (
         _filtered_query(db, search, violation_type, location, status, task_id, date_from, date_to)
+        .filter(Violation.status != STATUS_REJECTED)
         .order_by(Violation.occurred_at.desc(), Violation.id.desc()).all()
     )
-    filters = {"search": search, "violation_type": violation_type if violation_type not in ALL_TYPES else None,
-               "location": location if location not in ALL_LOCATIONS else None,
-               "status": status if status not in ALL_STATUSES else None, "task_id": task_id,
+    filters = {"search": search, "violation_type": violation_type, "location": location, "status": status,
+               "task_id": task_id,
                "date_from": date_from.strftime("%d/%m/%Y") if date_from else None,
-               "date_to": date_to.strftime("%d/%m/%Y") if date_to else None}
+               "date_to": date_to.strftime("%d/%m/%Y") if date_to else None,
+               "excluded": "hồ sơ đã từ chối"}
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
     if format == "pdf":
         content, media, ext = build_pdf(items, filters, user.full_name), "application/pdf", "pdf"
@@ -131,15 +123,13 @@ def export_violations(
 @router.get("/summary/counts")
 def get_violation_counts(db: Session = Depends(get_db)):
     """Số liệu cho các thẻ tóm tắt trên trang Danh sách vi phạm."""
-    start, end = _today_range()
-    q = db.query(Violation)
+    counts = violation_counts(db)
     return {
-        "totalViolations": q.count(),
-        # Theo thời điểm vi phạm (occurred_at) — cùng trường với bộ lọc ngày và biểu đồ theo ngày
-        "todayViolations": q.filter(Violation.occurred_at >= start, Violation.occurred_at < end).count(),
-        "pendingApproval": q.filter(Violation.status == "Chưa xử lý").count(),
-        "confirmedViolations": q.filter(Violation.status == "Đã xác nhận").count(),
-        "rejectedViolations": q.filter(Violation.status == "Từ chối").count(),
+        "totalViolations": counts["total"],
+        "todayViolations": counts["today"],
+        "pendingApproval": counts["pending"],
+        "confirmedViolations": counts["confirmed"],
+        "rejectedViolations": counts["rejected"],
     }
 
 
@@ -205,11 +195,7 @@ def update_violation_status(
     if not item:
         raise HTTPException(status_code=404, detail="Không tìm thấy hồ sơ vi phạm")
 
-    if payload.reason_code is not None and payload.reason_code not in REASON_LABELS:
-        raise HTTPException(status_code=400, detail="Mã lý do không hợp lệ")
-    if payload.reason_code and payload.status != "Từ chối":
-        raise HTTPException(status_code=400, detail="Lý do có mã chỉ dùng khi từ chối hồ sơ")
-    note = payload.note or (REASON_LABELS.get(payload.reason_code or "") or None)
+    note = payload.note or None
 
     if item.status != payload.status:
         db.add(ViolationReview(
@@ -219,6 +205,66 @@ def update_violation_status(
         item.status = payload.status
         db.commit()
         db.refresh(item)
+    return violation_to_response(item)
+
+
+def _clean(value: Optional[str]) -> Optional[str]:
+    value = " ".join((value or "").split())
+    return value or None
+
+
+@router.patch("/{violation_id}", response_model=ViolationResponse)
+def update_violation_info(
+    violation_id: int,
+    payload: ViolationUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Sửa thông tin hồ sơ khi AI nhận sai (biển số, loại xe, màu xe, loại vi phạm).
+    Mỗi lần sửa được ghi vào violation_reviews (trạng thái giữ nguyên, ghi chú liệt kê giá trị cũ -> mới)."""
+    item = violation_query(db).filter(Violation.id == violation_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hồ sơ vi phạm")
+
+    sent = payload.model_fields_set
+    changes: list[str] = []
+
+    def apply(field: str, label: str, new):
+        old = getattr(item, field)
+        if new != old:
+            changes.append(f"{label}: {old or '—'} → {new or '—'}")
+            setattr(item, field, new)
+
+    if "license_plate" in sent:
+        plate = _clean(payload.license_plate)
+        if not plate:
+            raise HTTPException(status_code=400, detail="Biển số không được để trống")
+        apply("license_plate", "Biển số", plate.upper())
+    if "vehicle_type" in sent:
+        apply("vehicle_type", "Loại xe", _clean(payload.vehicle_type))
+    if "vehicle_color" in sent:
+        apply("vehicle_color", "Màu xe", _clean(payload.vehicle_color))
+    if "violation_type_id" in sent and payload.violation_type_id != item.violation_type_id:
+        vt = db.get(ViolationType, payload.violation_type_id) if payload.violation_type_id else None
+        if vt is None:
+            raise HTTPException(status_code=400, detail="Loại vi phạm không hợp lệ")
+        changes.append(f"Hành vi: {item.violation_type.name} → {vt.name}")
+        item.violation_type_id = vt.id
+        item.violation_type = vt
+
+    if not changes:
+        return violation_to_response(item)
+
+    note = "Sửa thông tin: " + "; ".join(changes)
+    reason = _clean(payload.note)
+    if reason:
+        note += f" · Lý do: {reason}"
+    db.add(ViolationReview(
+        violation_id=item.id, reviewer_id=user.id,
+        old_status=item.status, new_status=item.status, note=note[:500],
+    ))
+    db.commit()
+    item = violation_query(db).filter(Violation.id == violation_id).first()
     return violation_to_response(item)
 
 

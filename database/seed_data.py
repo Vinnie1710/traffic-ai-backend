@@ -8,7 +8,7 @@ import string
 
 from sqlalchemy.orm import Session
 
-from database.models import User, ViolationType
+from database.models import User, Violation, ViolationType
 from database.lookups import (
     ADMIN_EMAIL, ADMIN_PASSWORD, LEGACY_DEFAULT_PASSWORD, VIOLATION_TYPE_SEED, has_active_admin, hash_password,
     verify_password,
@@ -37,7 +37,7 @@ def _ensure_admin(db: Session) -> None:
 
 
 def _warn_default_passwords(db: Session) -> None:
-    for u in db.query(User).filter(User.role == "admin", User.is_active.is_(True)).all():
+    for u in db.query(User).filter(User.role == "admin", User.is_active == True).all():  # noqa: E712
         if verify_password(LEGACY_DEFAULT_PASSWORD, u.password_hash):
             print(f"⚠️  Tài khoản quản trị {u.email} vẫn dùng mật khẩu mặc định '{LEGACY_DEFAULT_PASSWORD}'. "
                   "Hãy đổi ngay ở trang Tài khoản trước khi mở hệ thống ra mạng ngoài.", flush=True)
@@ -47,6 +47,11 @@ def seed_lookups(db: Session) -> None:
     for code, name, desc in VIOLATION_TYPE_SEED:
         if not db.query(ViolationType).filter(ViolationType.code == code).first():
             db.add(ViolationType(code=code, name=name, description=desc))
+    # Loại vi phạm đã bỏ khỏi hệ thống (VD: NO_HELMET): xoá khỏi danh mục nếu không còn hồ sơ nào dùng
+    codes = [code for code, _, _ in VIOLATION_TYPE_SEED]
+    for vt in db.query(ViolationType).filter(ViolationType.code.notin_(codes)).all():
+        if not db.query(Violation.id).filter(Violation.violation_type_id == vt.id).first():
+            db.delete(vt)
     db.commit()
     _ensure_admin(db)
     _warn_default_passwords(db)

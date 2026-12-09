@@ -8,7 +8,6 @@ from typing import Optional
 VIOLATION_TYPES = {
     "RED_LIGHT": ("Vượt đèn đỏ", "Đi thẳng / rẽ trái / rẽ phải khi đèn đỏ"),
     "STOP_LINE": ("Không dừng đúng vạch khi đèn đỏ", "Vượt qua vạch dừng và dừng lại trong giao lộ khi đèn đỏ"),
-    "NO_HELMET": ("Không đội mũ bảo hiểm", "Người điều khiển / ngồi sau xe máy không đội mũ bảo hiểm"),
 }
 
 
@@ -26,8 +25,6 @@ def classify_reason(reason: Optional[str]) -> str:
         'Vi pham: Qua stopline va dung yen qua 5.0s khi den do' -> STOP_LINE
     """
     t = fold_text(reason)
-    if "mu bao hiem" in t or "helmet" in t:
-        return "NO_HELMET"
     if "dung yen" in t or "stopline" in t or "vach" in t:
         return "STOP_LINE"
     return "RED_LIGHT"

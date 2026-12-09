@@ -42,7 +42,6 @@ runs/
 static/uploads/
 static/outputs/
 static/evidence/
+# File upload tạm (server.py đặt tempfile vào đây thay vì ổ C)
+tmp/
 
-# File test và tài liệu thuyết trình (chỉ dùng cục bộ)
-test_*.py
-thuyet_trinh*.md

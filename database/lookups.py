@@ -1,5 +1,6 @@
 # database/lookups.py
 # Danh mục dữ liệu dùng chung + các hàm tiện ích truy vấn
+import datetime
 import hashlib
 import hmac
 import os
@@ -8,9 +9,9 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 from database.models import (
-    AnalysisTask, User, Video, Violation, ViolationType,
+    STATUS_CONFIRMED, STATUS_PENDING, STATUS_REJECTED, AnalysisTask, User, Video, Violation, ViolationType,
 )
-from utils.labels import VIOLATION_TYPES, classify_reason, fold_text, vehicle_label  # noqa: F401  (dùng lại ở module khác)
+from utils.labels import VIOLATION_TYPES, classify_reason, vehicle_label  # noqa: F401  (classify_reason dùng lại ở module khác)
 
 # ── Danh mục loại vi phạm (khai báo ở utils/labels.py) ───────────────────────
 VIOLATION_TYPE_SEED = [(code, name, desc) for code, (name, desc) in VIOLATION_TYPES.items()]
@@ -58,7 +59,7 @@ AUTO_APPROVE_REGISTRATION = os.getenv("AUTO_APPROVE_REGISTRATION", "0").strip().
 
 
 def has_active_admin(db: Session) -> bool:
-    return db.query(User.id).filter(User.role == "admin", User.is_active.is_(True)).first() is not None
+    return db.query(User.id).filter(User.role == "admin", User.is_active == True).first() is not None  # noqa: E712
 
 
 # ── Truy vấn ────────────────────────────────────────────────────────────────
@@ -68,6 +69,25 @@ def violation_query(db: Session):
         joinedload(Violation.violation_type),
         joinedload(Violation.task).joinedload(AnalysisTask.video).joinedload(Video.location),
     )
+
+
+def violation_counts(db: Session) -> dict:
+    """Số hồ sơ: tổng, hôm nay (theo thời điểm vi phạm) và theo từng trạng thái.
+    Dùng chung cho thẻ tóm tắt ở trang Vi phạm, Thống kê, Tổng quan và trạng thái hệ thống (đếm bằng SQL)."""
+    by_status = dict(db.query(Violation.status, func.count(Violation.id)).group_by(Violation.status).all())
+    start = datetime.datetime.combine(datetime.date.today(), datetime.time.min)
+    today = (
+        db.query(func.count(Violation.id))
+        .filter(Violation.occurred_at >= start, Violation.occurred_at < start + datetime.timedelta(days=1))
+        .scalar()
+    )
+    return {
+        "total": sum(by_status.values()),
+        "today": today or 0,
+        "pending": by_status.get(STATUS_PENDING, 0),
+        "confirmed": by_status.get(STATUS_CONFIRMED, 0),
+        "rejected": by_status.get(STATUS_REJECTED, 0),
+    }
 
 
 def next_violation_code(db: Session) -> str:

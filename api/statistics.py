@@ -1,5 +1,4 @@
 # api/statistics.py
-import datetime
 from collections import defaultdict
 from fastapi import APIRouter, Depends
 from sqlalchemy import func
@@ -7,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from database.connection import get_db
 from database.models import TaskModelStat, Violation, ViolationType
-from database.lookups import normalize_vehicle_type
+from database.lookups import normalize_vehicle_type, violation_counts
 
 router = APIRouter(prefix="/api/v1/statistics", tags=["Statistics"])
 
@@ -33,7 +32,6 @@ def _model_accuracy(db: Session, violations) -> dict:
     return {
         "vehicle": pct("Vehicle", _avg(v.confidence_vehicle for v in violations)),
         "trafficLight": pct("Traffic Light", _avg(v.confidence_light for v in violations)),
-        "helmet": pct("Helmet", None),
         "plateOcr": pct("License Plate", _avg(v.confidence_plate for v in violations)),
         "overall": overall,
     }
@@ -42,9 +40,9 @@ def _model_accuracy(db: Session, violations) -> dict:
 @router.get("/summary")
 def get_statistics_summary(db: Session = Depends(get_db)):
     """Thống kê tổng hợp cho trang Statistics, tính hoàn toàn từ dữ liệu trong DB."""
-    violations = db.query(Violation).all()
-    total = len(violations)
-    today = datetime.date.today()
+    violations = db.query(Violation).all()   # cần từng hồ sơ để gom loại xe / ngày / độ tin cậy
+    counts = violation_counts(db)
+    total = counts["total"]
 
     # Theo loại vi phạm: liệt kê đủ mọi loại trong danh mục (kể cả loại = 0)
     type_counts = dict(
@@ -72,10 +70,10 @@ def get_statistics_summary(db: Session = Depends(get_db)):
 
     return {
         "totalViolations": total,
-        "todayViolations": sum(1 for v in violations if v.occurred_at.date() == today),
-        "confirmedViolations": sum(1 for v in violations if v.status == "Đã xác nhận"),
-        "pendingApproval": sum(1 for v in violations if v.status == "Chưa xử lý"),
-        "rejectedViolations": sum(1 for v in violations if v.status == "Từ chối"),
+        "todayViolations": counts["today"],
+        "confirmedViolations": counts["confirmed"],
+        "pendingApproval": counts["pending"],
+        "rejectedViolations": counts["rejected"],
         "avgConfidence": _avg(v.confidence_overall for v in violations) or 0.0,
         "byType": by_type,
         "byVehicle": by_vehicle,

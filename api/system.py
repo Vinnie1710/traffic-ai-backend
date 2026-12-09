@@ -11,7 +11,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 from api.deps import get_current_user
-from database.connection import engine, get_db
+from database.connection import get_db
+from database.lookups import violation_counts
 from database.models import AnalysisTask, Violation
 
 router = APIRouter(prefix="/api/v1/system", tags=["System"], dependencies=[Depends(get_current_user)])
@@ -34,7 +35,7 @@ def _ai_device() -> dict:
 
 
 def _model_files() -> list[dict]:
-    """Các file trọng số mà pipeline thực sự nạp (5 mô hình phát hiện + OCR ký tự biển số)."""
+    """Các file trọng số mà pipeline thực sự nạp (phương tiện, đèn giao thông, biển số, OCR biển số)."""
     from models.weights import weight_label
     from utils.pipeline import MODEL_INFO, OCR_INFO
     entries = list(MODEL_INFO.items()) + [("OCR", OCR_INFO)]
@@ -56,13 +57,13 @@ def system_status(db: Session = Depends(get_db)):
     last_fps = None
     if last is not None and last.total_frames and last.processing_time_sec:
         last_fps = round(last.total_frames / last.processing_time_sec, 1)
-    pending_review = db.query(func.count(Violation.id)).filter(Violation.status == "Chưa xử lý").scalar() or 0
+    pending_review = violation_counts(db)["pending"]
     models = _model_files()
     device = _ai_device()
     return {
         "online": True,
         "server_time": datetime.datetime.now().isoformat(timespec="seconds"),
-        "database": "SQL Server" if engine.dialect.name == "mssql" else engine.dialect.name,
+        "database": "SQL Server",
         "device": device,
         "models": {"total": len(models), "available": sum(m["available"] for m in models), "items": models},
         "ai_state": "busy" if active else ("ready" if all(m["available"] for m in models) else "degraded"),

@@ -1,7 +1,10 @@
 # schemas/location.py
 import datetime
 from typing import Optional
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+# 1 đa giác vùng ra: >= 3 điểm [x, y], tọa độ tỉ lệ 0..1 theo khung hình (không phụ thuộc độ phân giải video)
+Polygon = list[tuple[float, float]]
 
 
 class LocationBase(BaseModel):
@@ -34,8 +37,39 @@ class LocationUpdate(LocationBase):
     pass
 
 
+class LocationZones(BaseModel):
+    """Các vùng của camera tại địa điểm:
+    - bottom: làn chờ trước vạch dừng — chỉ xe xuất hiện ở đây mới được theo dõi (bắt buộc)
+    - left / straight / right: lối ra; xe qua vạch rồi vào vùng nào thì hướng đi là hướng đó.
+      Giao lộ không có hướng nào thì bỏ trống vùng đó (VD ngã ba không có đi thẳng)."""
+    bottom: Optional[Polygon] = None
+    left: Optional[Polygon] = None
+    straight: Optional[Polygon] = None
+    right: Optional[Polygon] = None
+
+    @field_validator("bottom", "left", "straight", "right")
+    @classmethod
+    def _check_polygon(cls, v: Optional[Polygon]) -> Optional[Polygon]:
+        if not v:
+            return None
+        if len(v) < 3:
+            raise ValueError("Mỗi vùng cần ít nhất 3 điểm")
+        if any(not (0 <= x <= 1 and 0 <= y <= 1) for x, y in v):
+            raise ValueError("Tọa độ điểm phải nằm trong khung hình (0..1)")
+        return [(round(x, 4), round(y, 4)) for x, y in v]
+
+    @model_validator(mode="after")
+    def _required(self):
+        if not self.bottom:
+            raise ValueError("Cần vẽ vùng làn chờ (bottom)")
+        if not (self.left or self.straight or self.right):
+            raise ValueError("Cần vẽ ít nhất một vùng ra (rẽ trái / đi thẳng / rẽ phải)")
+        return self
+
+
 class LocationResponse(LocationBase):
     id: int
     created_at: datetime.datetime
     video_count: int = 0
     violation_count: int = 0
+    zones: Optional[LocationZones] = None

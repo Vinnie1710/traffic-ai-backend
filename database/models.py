@@ -7,8 +7,7 @@
 #     │   locations ─┘                                       └──< violation_reviews >── users
 #     └──< user_sessions
 #
-# Chưa có dữ liệu camera nên "nguồn dữ liệu" là video được upload.
-# Khi có camera: tạo bảng cameras (location_id) và thêm cột videos.camera_id (nullable).
+# Nguồn dữ liệu là video được upload; mỗi video gắn với một địa điểm (locations.zones = vùng giám sát).
 from __future__ import annotations
 
 import datetime
@@ -26,9 +25,12 @@ def _now() -> datetime.datetime:
     return datetime.datetime.now()
 
 
-# Trạng thái hồ sơ vi phạm (giữ tiếng Việt để tương thích Frontend)
-VIOLATION_STATUSES = ("Chưa xử lý", "Đã xác nhận", "Từ chối")
-TASK_STATUSES = ("pending", "processing", "completed", "failed")
+# Trạng thái hồ sơ vi phạm (giữ tiếng Việt để tương thích Frontend). Dùng các hằng này, KHÔNG gõ lại chuỗi:
+# gõ sai một dấu thì truy vấn trả về 0 hồ sơ mà không báo lỗi.
+STATUS_PENDING = "Chưa xử lý"
+STATUS_CONFIRMED = "Đã xác nhận"
+STATUS_REJECTED = "Từ chối"
+VIOLATION_STATUSES = (STATUS_PENDING, STATUS_CONFIRMED, STATUS_REJECTED)
 
 
 class User(Base):
@@ -76,6 +78,10 @@ class Location(Base):
     address: Mapped[Optional[str]] = mapped_column(Unicode(255), nullable=True)
     latitude: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     longitude: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    # Các vùng của camera (JSON, tọa độ tỉ lệ 0..1): làn chờ + lối ra
+    #   {"bottom": [[x, y], ...], "left": [...], "straight": [...], "right": [...]}
+    # Vẽ ở trang Địa điểm; NULL = chưa vẽ -> chưa phân tích được video của địa điểm này.
+    zones: Mapped[Optional[str]] = mapped_column(Unicode(), nullable=True)
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False, default=_now)
 
     videos: Mapped[list[Video]] = relationship(back_populates="location")
@@ -155,7 +161,7 @@ class ViolationType(Base):
     __tablename__ = "violation_types"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    code: Mapped[str] = mapped_column(String(30), unique=True, nullable=False)   # 'RED_LIGHT', 'NO_HELMET', ...
+    code: Mapped[str] = mapped_column(String(30), unique=True, nullable=False)   # 'RED_LIGHT', 'STOP_LINE'
     name: Mapped[str] = mapped_column(Unicode(100), unique=True, nullable=False) # 'Vượt đèn đỏ', ...
     description: Mapped[Optional[str]] = mapped_column(Unicode(255), nullable=True)
 
@@ -191,12 +197,11 @@ class Violation(Base):
     confidence_vehicle: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     confidence_light: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     confidence_plate: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
-    confidence_violation: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
 
-    status: Mapped[str] = mapped_column(Unicode(50), nullable=False, default="Chưa xử lý", index=True)
+    status: Mapped[str] = mapped_column(Unicode(50), nullable=False, default=STATUS_PENDING, index=True)
     evidence_image: Mapped[Optional[str]] = mapped_column(Unicode(255), nullable=True)
     plate_crop_image: Mapped[Optional[str]] = mapped_column(Unicode(255), nullable=True)
-    # Ảnh cận cảnh đối tượng vi phạm (VD: người lái không đội mũ, đầu được khoanh đỏ); NULL nếu không có
+    # Ảnh cận cảnh xe + người lái vi phạm; NULL nếu không có
     subject_crop_image: Mapped[Optional[str]] = mapped_column(Unicode(255), nullable=True)
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False, default=_now)
 

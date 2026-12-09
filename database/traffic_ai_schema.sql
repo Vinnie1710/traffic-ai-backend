@@ -8,14 +8,11 @@
 --   locations ───┘                                 │
 --          └───────────────< violation_reviews >───┘ (reviewer = users)
 --
---   Chưa có dữ liệu camera -> nguồn dữ liệu là VIDEO upload. Khi có camera:
---   tạo bảng cameras(location_id) và thêm cột videos.camera_id (NULL được) - xem cuối file.
+--   Nguồn dữ liệu là VIDEO upload; mỗi video gắn với một địa điểm (locations.zones = vùng giám sát của camera).
 --
 -- CÁCH CHẠY: mở file trong SSMS (Ctrl+O) -> F5.
 --   * Script chỉ tạo cấu trúc + danh mục loại vi phạm (bảng locations để trống).
---   * Tài khoản admin (mật khẩu băm PBKDF2) và việc CHUYỂN DỮ LIỆU CŨ
---     được server.py tự làm khi khởi động (python server.py).
---   * Nếu DB còn bảng cấu trúc cũ, script đổi tên thành *_legacy (KHÔNG xóa dữ liệu).
+--   * Tài khoản admin (mật khẩu băm PBKDF2) được server.py tự tạo khi khởi động (python server.py).
 -- =========================================================================================
 
 IF NOT EXISTS (SELECT name FROM sys.databases WHERE name = N'traffic_ai_db')
@@ -23,24 +20,6 @@ IF NOT EXISTS (SELECT name FROM sys.databases WHERE name = N'traffic_ai_db')
 GO
 
 USE [traffic_ai_db];
-GO
-
--- -----------------------------------------------------------------------------------------
--- 0. GIỮ LẠI BẢNG CẤU TRÚC CŨ (đổi tên, không xóa) để server.py chuyển dữ liệu sang bảng mới
--- -----------------------------------------------------------------------------------------
-IF OBJECT_ID(N'dbo.violations', N'U') IS NOT NULL AND COL_LENGTH(N'dbo.violations', N'task_id') IS NULL
-   AND OBJECT_ID(N'dbo.violations_legacy', N'U') IS NULL
-    EXEC sp_rename N'dbo.violations', N'violations_legacy';
-GO
-
-IF OBJECT_ID(N'dbo.analysis_tasks', N'U') IS NOT NULL AND COL_LENGTH(N'dbo.analysis_tasks', N'video_id') IS NULL
-   AND OBJECT_ID(N'dbo.analysis_tasks_legacy', N'U') IS NULL
-    EXEC sp_rename N'dbo.analysis_tasks', N'analysis_tasks_legacy';
-GO
-
--- Bảng cameras của phiên bản rất cũ (không còn dùng)
-IF OBJECT_ID(N'dbo.cameras', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.cameras_legacy', N'U') IS NULL
-    EXEC sp_rename N'dbo.cameras', N'cameras_legacy';
 GO
 
 -- -----------------------------------------------------------------------------------------
@@ -86,6 +65,7 @@ CREATE TABLE [dbo].[locations] (
     [address]    NVARCHAR(255) NULL,
     [latitude]   FLOAT NULL,
     [longitude]  FLOAT NULL,
+    [zones]      NVARCHAR(MAX) NULL,                -- làn chờ + vùng ra trái / thẳng / phải (JSON, tọa độ 0..1)
     [created_at] DATETIME2 NOT NULL CONSTRAINT [DF_locations_created_at] DEFAULT SYSDATETIME()
 );
 GO
@@ -180,7 +160,7 @@ BEGIN
         [license_plate]        NVARCHAR(50) NOT NULL,
         [vehicle_type]         NVARCHAR(100) NULL,
         [vehicle_color]        NVARCHAR(50) NULL,
-        [ai_reason]            NVARCHAR(255) NULL,          -- mô tả gốc từ thuật toán quỹ đạo
+        [ai_reason]            NVARCHAR(255) NULL,          -- mô tả gốc từ thuật toán (utils/traffic_violation.py)
         [frame_index]          INT NULL,
         [video_time_sec]       FLOAT NULL,                  -- mốc trên video (giây)
         [occurred_at]          DATETIME2 NOT NULL CONSTRAINT [DF_violations_occurred_at] DEFAULT SYSDATETIME(),
@@ -188,11 +168,10 @@ BEGIN
         [confidence_vehicle]   FLOAT NULL,
         [confidence_light]     FLOAT NULL,
         [confidence_plate]     FLOAT NULL,
-        [confidence_violation] FLOAT NULL,
         [status]               NVARCHAR(50) NOT NULL CONSTRAINT [DF_violations_status] DEFAULT N'Chưa xử lý',
         [evidence_image]       NVARCHAR(255) NULL,
         [plate_crop_image]     NVARCHAR(255) NULL,
-        [subject_crop_image]   NVARCHAR(255) NULL,          -- ảnh cận cảnh người vi phạm (lỗi mũ)
+        [subject_crop_image]   NVARCHAR(255) NULL,          -- ảnh cận cảnh xe + người lái vi phạm
         [created_at]           DATETIME2 NOT NULL CONSTRAINT [DF_violations_created_at] DEFAULT SYSDATETIME(),
         CONSTRAINT [ck_violations_status] CHECK ([status] IN (N'Chưa xử lý', N'Đã xác nhận', N'Từ chối'))
     );
@@ -230,8 +209,7 @@ GO
 MERGE [dbo].[violation_types] AS t
 USING (VALUES
     ('RED_LIGHT', N'Vượt đèn đỏ',                     N'Đi thẳng / rẽ trái / rẽ phải khi đèn đỏ'),
-    ('STOP_LINE', N'Không dừng đúng vạch khi đèn đỏ', N'Vượt qua vạch dừng và dừng lại trong giao lộ khi đèn đỏ'),
-    ('NO_HELMET', N'Không đội mũ bảo hiểm',           N'Người điều khiển / ngồi sau xe máy không đội mũ bảo hiểm')
+    ('STOP_LINE', N'Không dừng đúng vạch khi đèn đỏ', N'Vượt qua vạch dừng và dừng lại trong giao lộ khi đèn đỏ')
 ) AS s ([code], [name], [description])
 ON t.[code] = s.[code]
 WHEN NOT MATCHED THEN INSERT ([code], [name], [description]) VALUES (s.[code], s.[name], s.[description]);
@@ -240,19 +218,5 @@ GO
 -- Bảng locations KHÔNG có dữ liệu cố định: địa điểm do người dùng quản lý qua API /api/v1/locations
 -- (mọi lần phân tích video đều bắt buộc chọn một địa điểm).
 
-PRINT N'✅ Đã tạo 9 bảng Traffic AI. Chạy "python server.py" để tạo tài khoản admin và chuyển dữ liệu cũ (nếu có). Không có dữ liệu demo.';
+PRINT N'✅ Đã tạo 9 bảng Traffic AI. Chạy "python server.py" để tạo tài khoản admin. Không có dữ liệu demo.';
 GO
-
--- -----------------------------------------------------------------------------------------
--- (TƯƠNG LAI) KHI CÓ DỮ LIỆU CAMERA - bỏ comment để thêm:
--- -----------------------------------------------------------------------------------------
--- CREATE TABLE [dbo].[cameras] (
---     [id]          INT IDENTITY(1,1) NOT NULL CONSTRAINT [PK_cameras] PRIMARY KEY,
---     [location_id] INT NOT NULL CONSTRAINT [FK_cameras_locations] FOREIGN KEY REFERENCES [dbo].[locations]([id]),
---     [name]        NVARCHAR(100) NOT NULL,
---     [stream_url]  NVARCHAR(500) NULL,
---     [status]      VARCHAR(20) NOT NULL DEFAULT 'offline',
---     [created_at]  DATETIME2 NOT NULL DEFAULT SYSDATETIME()
--- );
--- ALTER TABLE [dbo].[videos] ADD [camera_id] INT NULL
---     CONSTRAINT [FK_videos_cameras] FOREIGN KEY REFERENCES [dbo].[cameras]([id]);

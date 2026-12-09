@@ -2,6 +2,21 @@
 # Điểm khởi chạy chính của Backend API (FastAPI) kết nối với Angular Frontend
 import os
 import re
+import sys
+import tempfile
+
+# Log có emoji / tiếng Việt: console không dùng UTF-8 (ghi log ra file, cmd cp1252) thì in '?' thay cho ký tự
+# không hiển thị được, thay vì lỗi UnicodeEncodeError làm dừng server.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(errors="replace")
+
+# File upload lớn được Starlette ghi tạm ra thư mục TEMP của hệ thống (mặc định ổ C). Ổ C đầy -> upload báo
+# "There was an error parsing the body". Dùng thư mục tmp/ cạnh backend (cùng ổ với uploads) cho chắc chắn.
+_TMP_DIR = os.getenv("UPLOAD_TMP_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "tmp")
+os.makedirs(_TMP_DIR, exist_ok=True)
+tempfile.tempdir = _TMP_DIR
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -9,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from database.connection import engine, Base, SessionLocal
 import database.models  # noqa: F401  (đăng ký toàn bộ bảng vào Base.metadata)
 from database.seed_data import seed_lookups
-from database.migrate import add_missing_columns, rename_legacy_table, migrate_legacy_rows, mark_interrupted_tasks, upgrade_task_status_constraint
+from database.migrate import add_missing_columns, mark_interrupted_tasks
 from api.violations import router as violations_router
 from api.analyze import router as analyze_router
 from api.statistics import router as statistics_router
@@ -22,21 +37,15 @@ from fastapi import Depends, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
-# 1. Nếu bảng violations còn cấu trúc cũ -> đổi tên thành violations_legacy (giữ nguyên dữ liệu)
-rename_legacy_table(engine)
-
-# 2. Tạo các bảng mới nếu chưa có (users, locations, videos, analysis_tasks, ...)
+# 1. Tạo các bảng còn thiếu (users, locations, videos, analysis_tasks, ...) và thêm cột mới vào bảng đã có
 Base.metadata.create_all(bind=engine)
-# 2b. Bảng đã có từ trước: thêm các cột mới (VD: violations.subject_crop_image)
 add_missing_columns(engine)
-upgrade_task_status_constraint(engine)
 
-# 3. Dữ liệu hệ thống (loại vi phạm, admin) -> chuyển dữ liệu cũ (nếu có) -> dọn task bị gián đoạn
+# 2. Dữ liệu hệ thống (loại vi phạm, admin) -> dọn task bị gián đoạn
 #    Không nạp dữ liệu demo: DB chỉ chứa dữ liệu thật do người dùng tạo.
 db = SessionLocal()
 try:
     seed_lookups(db)
-    migrate_legacy_rows(engine, db)
     mark_interrupted_tasks(db)
 finally:
     db.close()
@@ -123,5 +132,7 @@ app.include_router(system_router)
 
 if __name__ == "__main__":
     import uvicorn
-    # Khởi chạy server trên cổng 8000
-    uvicorn.run("server:app", host="0.0.0.0", port=8000, reload=True)
+    # Khởi chạy server trên cổng 8000, tự khởi động lại khi sửa code (.py).
+    # Lưu ý: khởi động lại giữa chừng làm hỏng lần phân tích video đang chạy -> cần phân tích video dài mà không
+    # bị gián đoạn thì chạy: python server.py --no-reload
+    uvicorn.run("server:app", host="0.0.0.0", port=8000, reload="--no-reload" not in sys.argv)

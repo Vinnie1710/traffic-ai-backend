@@ -1,8 +1,10 @@
 # api/analyze.py
 # Upload video, chạy pipeline AI nền và trả kết quả. Mọi trạng thái task được lưu DB (bảng analysis_tasks).
 import datetime
+import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -10,18 +12,21 @@ from typing import Optional
 
 import cv2
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 from database.connection import SessionLocal, get_db
 from database.lookups import (
     classify_reason, get_violation_type,
-    next_violation_code, normalize_vehicle_type, violation_query,
+    next_violation_code, normalize_vehicle_type, violation_counts, violation_query,
 )
-from database.models import AnalysisTask, Location, TaskModelStat, User, Video, Violation, ViolationType
+from database.models import (
+    STATUS_PENDING, AnalysisTask, Location, TaskModelStat, User, Video, Violation, ViolationType,
+)
 from api.deps import get_current_user, require_admin
 from api.cleanup import delete_task_results, delete_video_if_orphan
+from api.locations import video_frame_jpeg
 from schemas.violation import violation_to_response
 
 router = APIRouter(prefix="/api/v1/analyze", tags=["Analyze Video AI"])
@@ -67,9 +72,10 @@ from utils.pipeline import MODEL_INFO  # noqa: E402  (khai báo duy nhất, dùn
 
 
 def _model_classes(module_name: str) -> list:
-    """Tên class lấy trực tiếp từ model YOLO nếu đã được nạp (không ép nạp model chỉ để đọc tên)."""
+    """Tên class của mô hình nếu đã được nạp (không ép nạp model chỉ để đọc tên). Module có CLASSES (VD đèn giao
+    thông lấy từ mô hình gộp) -> chỉ liệt kê các lớp hệ thống thực sự dùng."""
     mod = sys.modules.get(module_name)
-    names = getattr(getattr(mod, "model", None), "names", None) or {}
+    names = getattr(mod, "CLASSES", None) or getattr(getattr(mod, "model", None), "names", None) or {}
     return list(names.values()) if isinstance(names, dict) else list(names)
 
 
@@ -94,8 +100,7 @@ def _video_meta(path: str) -> dict:
 
 def _plate_confidence(sidebar, track_id: int, plate_text: str) -> Optional[float]:
     """Điểm OCR trung bình của các lượt đọc ra đúng biển số đã chốt (%)."""
-    track = getattr(sidebar, "vote_tracker", None) and sidebar.vote_tracker.tracks.get(track_id)
-    votes = (track or {}).get("votes", {}).get(plate_text)
+    votes = sidebar.vote_tracker.tracks.get(track_id, {}).get("votes", {}).get(plate_text)
     return round(sum(votes) / len(votes) * 100, 1) if votes else None
 
 
@@ -145,48 +150,47 @@ def _run_pipeline(task_id: str):
 
 def _execute(db: Session, task: AnalysisTask, video: Video):
     """Chạy pipeline dùng chung (utils/pipeline.py) trên video; lưu vi phạm + ảnh bằng chứng vào DB."""
-    from utils.draw_detections import NO_HELMET_COLOR
-    from utils.pipeline import TrafficPipeline
+    from utils.pipeline import TrafficPipeline, VideoFrames, check_frames_read, open_video
+
+    location = video.location
+    if location is None or not location.zones:
+        raise RuntimeError("Địa điểm của video chưa vẽ vùng (trang Phân tích video -> Vẽ vùng)")
 
     start_time = time.time()
-    cap = cv2.VideoCapture(video.stored_path)
-    if not cap.isOpened():
-        raise RuntimeError(f"Không thể mở file video {video.original_name}")
-
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    raw_fps = cap.get(cv2.CAP_PROP_FPS)
-    fps = raw_fps if 0 < raw_fps <= 120 else 30.0
-    task.total_frames = total_frames
-    task.fps = round(fps, 2)
-    db.commit()
-
-    pipeline = TrafficPipeline(fps)
     output_filename = f"analyzed_{task.id}.mp4"
     output_path = os.path.join(OUTPUT_DIR, output_filename)
-    # Ưu tiên H.264 (avc1) để trình duyệt phát được; fallback mp4v nếu OpenCV không hỗ trợ
-    out = cv2.VideoWriter(output_path, cv2.VideoWriter.fourcc(*"avc1"), fps, pipeline.output_size)
-    if not out.isOpened():
-        out = cv2.VideoWriter(output_path, cv2.VideoWriter.fourcc(*"mp4v"), fps, pipeline.output_size)
-    if not out.isOpened():
-        raise RuntimeError("Không thể khởi tạo VideoWriter để ghi video kết quả")
-
     base_time = video.recorded_at or video.uploaded_at
-    frame_idx = 0
+    frames = None
     new_count = 0
     saved = []   # [(item sidebar, dòng Violation)] để cập nhật biển số khi xử lý xong
+    cap = open_video(video.stored_path)
+    out = None
     try:
-        while True:
-            ret, raw = cap.read()
-            if not ret:
-                break
-            frame_idx += 1
+        if not cap.isOpened():
+            raise RuntimeError(f"Không thể mở file video {video.original_name}")
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        raw_fps = cap.get(cv2.CAP_PROP_FPS)
+        fps = raw_fps if 0 < raw_fps <= 120 else 30.0
+        task.total_frames = total_frames
+        task.fps = round(fps, 2)
+        db.commit()
+
+        pipeline = TrafficPipeline(fps, json.loads(location.zones))     # video 50 / 60 fps: xử lý ~25 khung/giây
+        # Ưu tiên H.264 (avc1) để trình duyệt phát được; fallback mp4v nếu OpenCV không hỗ trợ
+        out = cv2.VideoWriter(output_path, cv2.VideoWriter.fourcc(*"avc1"), pipeline.fps, pipeline.output_size)
+        if not out.isOpened():
+            out = cv2.VideoWriter(output_path, cv2.VideoWriter.fourcc(*"mp4v"), pipeline.fps, pipeline.output_size)
+        if not out.isOpened():
+            raise RuntimeError("Không thể khởi tạo VideoWriter để ghi video kết quả")
+
+        frames = VideoFrames(cap, pipeline.stride)
+        for frame_idx, (video_frame, raw) in enumerate(frames, 1):
             result = pipeline.process(raw, frame_idx)
 
             # Mỗi vi phạm mới -> lưu ảnh bằng chứng + 1 dòng violations
             for item in result.new_violations:
                 new_count += 1
-                saved.append((item, _save_violation(db, task, pipeline, item, result.evidence_frame, frame_idx, fps,
-                                                    base_time, NO_HELMET_COLOR)))
+                saved.append((item, _save_violation(db, task, pipeline, item, result.evidence_frame, base_time)))
                 task.violations_detected = new_count
                 db.commit()
 
@@ -194,14 +198,16 @@ def _execute(db: Session, task: AnalysisTask, video: Video):
 
             if task.id in CANCEL_REQUESTS:
                 raise TaskCancelled()
-            # Cập nhật tiến độ mỗi 5 frame để giao diện không trông như bị treo
+            # Cập nhật tiến độ mỗi 5 khung xử lý để giao diện không trông như bị treo (tiến độ tính theo khung video)
             if frame_idx % 5 == 0:
-                task.current_frame = frame_idx
-                task.progress = round(frame_idx / total_frames * 100, 1) if total_frames > 0 else 0.0
+                task.current_frame = video_frame
+                task.progress = round(video_frame / total_frames * 100, 1) if total_frames > 0 else 0.0
                 db.commit()
     finally:
         cap.release()
-        out.release()
+        if out is not None:
+            out.release()
+    check_frames_read(frames.read, total_frames)
 
     _refresh_saved_plates(pipeline, saved)
 
@@ -211,10 +217,10 @@ def _execute(db: Session, task: AnalysisTask, video: Video):
 
     task.status = "completed"
     task.progress = 100.0
-    task.current_frame = frame_idx
-    task.total_frames = frame_idx
+    task.current_frame = frames.read
+    task.total_frames = frames.read
     task.violations_detected = new_count
-    task.vehicles_scanned = len(pipeline.tracker.vehicles)
+    task.vehicles_scanned = len(pipeline.seen_track_ids)
     task.legitimate_turns = pipeline.tracker.legitimate_turn_count
     task.output_video_path = f"/static/outputs/{output_filename}"
     task.processing_time_sec = round(time.time() - start_time, 2)
@@ -222,37 +228,33 @@ def _execute(db: Session, task: AnalysisTask, video: Video):
     db.commit()
 
 
-def _save_violation(db: Session, task: AnalysisTask, pipeline, item: dict, evidence_frame, frame_idx: int,
-                    fps: float, base_time: datetime.datetime, helmet_color) -> Violation:
+def _save_violation(db: Session, task: AnalysisTask, pipeline, item: dict, evidence_frame,
+                    base_time: datetime.datetime) -> Violation:
     """Ghi ảnh bằng chứng / biển số / cận cảnh và thêm 1 dòng violations (chưa commit)."""
     tid = item["track_id"]
-    is_helmet = item.get("kind") == "NO_HELMET"
-    suffix = "_helmet" if is_helmet else ""   # 1 xe có thể có cả 2 lỗi -> không ghi đè ảnh
-    evidence_fname = f"evid_{task.id}_{tid}{suffix}.jpg"
+    evidence_fname = f"evid_{task.id}_{tid}.jpg"
     evidence = evidence_frame
     if item.get("highlight_bbox") is not None and evidence_frame is not None:
-        # Khoanh xe vi phạm trên ảnh bằng chứng: hồng (không đội mũ) / đỏ (vượt đèn đỏ, dừng sai vạch)
+        # Khoanh đỏ xe vi phạm trên ảnh bằng chứng
         evidence = evidence_frame.copy()
         hx1, hy1, hx2, hy2 = item["highlight_bbox"]
-        cv2.rectangle(evidence, (hx1 - 4, hy1 - 4), (hx2 + 4, hy2 + 4), helmet_color if is_helmet else (0, 0, 255), 3)
+        cv2.rectangle(evidence, (hx1 - 4, hy1 - 4), (hx2 + 4, hy2 + 4), (0, 0, 255), 3)
     if evidence is not None:
         cv2.imwrite(os.path.join(EVIDENCE_DIR, evidence_fname), evidence)
     plate_fname = None
     if item.get("plate_crop") is not None and item["plate_crop"].size > 0:
-        plate_fname = f"plate_{task.id}_{tid}{suffix}.jpg"
+        plate_fname = f"plate_{task.id}_{tid}.jpg"
         cv2.imwrite(os.path.join(EVIDENCE_DIR, plate_fname), item["plate_crop"])
     subject_fname = None
     if item.get("subject_crop") is not None and item["subject_crop"].size > 0:
-        subject_fname = f"subject_{task.id}_{tid}{suffix}.jpg"
+        subject_fname = f"subject_{task.id}_{tid}.jpg"
         cv2.imwrite(os.path.join(EVIDENCE_DIR, subject_fname), item["subject_crop"])
 
-    vsec = round(item.get("frame_idx", frame_idx) / fps, 2)
+    vsec = round(item["frame_idx"] / pipeline.fps, 2)
     conf_vehicle = pipeline.avg_conf_pct("Vehicle")
-    conf_light = None if is_helmet else pipeline.avg_conf_pct("Traffic Light")
+    conf_light = pipeline.avg_conf_pct("Traffic Light")
     conf_plate = _plate_confidence(pipeline.sidebar, tid, item["plate_text"])
-    nh = pipeline.no_helmet_conf.get(tid) if is_helmet else None
-    conf_extra = round(nh * 100, 1) if nh is not None else None
-    available = [c for c in (conf_vehicle, conf_light, conf_plate, conf_extra) if c is not None]
+    available = [c for c in (conf_vehicle, conf_light, conf_plate) if c is not None]
 
     violation = Violation(
         violation_code=next_violation_code(db),
@@ -262,16 +264,14 @@ def _save_violation(db: Session, task: AnalysisTask, pipeline, item: dict, evide
         license_plate=item["plate_text"],
         vehicle_type=normalize_vehicle_type(item.get("cls_name")),
         ai_reason=item.get("reason"),
-        frame_index=item.get("frame_idx", frame_idx),
+        frame_index=pipeline.video_frame(item["frame_idx"]),
         video_time_sec=vsec,
         occurred_at=base_time + datetime.timedelta(seconds=vsec),
         confidence_overall=round(sum(available) / len(available), 1) if available else None,
         confidence_vehicle=conf_vehicle,
         confidence_light=conf_light,
         confidence_plate=conf_plate,
-        # Không đội mũ: độ tin cậy TB các lần thấy no_helmet; vượt đèn: thuật toán quỹ đạo chưa có điểm
-        confidence_violation=conf_extra,
-        status="Chưa xử lý",
+        status=STATUS_PENDING,
         evidence_image=f"/static/evidence/{evidence_fname}",
         plate_crop_image=f"/static/evidence/{plate_fname}" if plate_fname else None,
         subject_crop_image=f"/static/evidence/{subject_fname}" if subject_fname else None,
@@ -283,7 +283,7 @@ def _save_violation(db: Session, task: AnalysisTask, pipeline, item: dict, evide
 
 def _refresh_saved_plates(pipeline, saved) -> None:
     """
-    Vi phạm được lưu ngay lúc kết luận, khi xe có thể chưa lộ biển số (VD lỗi không đội mũ kết luận lúc xe còn
+    Vi phạm được lưu ngay lúc kết luận, khi xe có thể chưa lộ biển số (VD kết luận lúc xe còn
     ở mép khung hình). Sidebar tiếp tục bình chọn biển số -> xử lý xong video thì ghi lại ảnh + chữ biển số mới
     cho các vi phạm có thay đổi (chưa commit).
     """
@@ -292,14 +292,13 @@ def _refresh_saved_plates(pipeline, saved) -> None:
             continue
         crop = item.get("plate_crop")
         if crop is not None and crop.size > 0:
-            suffix = "_helmet" if item.get("kind") == "NO_HELMET" else ""
-            plate_fname = f"plate_{violation.task_id}_{item['track_id']}{suffix}.jpg"
+            plate_fname = f"plate_{violation.task_id}_{item['track_id']}.jpg"
             cv2.imwrite(os.path.join(EVIDENCE_DIR, plate_fname), crop)
             violation.plate_crop_image = f"/static/evidence/{plate_fname}"
         violation.license_plate = item["plate_text"]
         violation.confidence_plate = _plate_confidence(pipeline.sidebar, item["track_id"], item["plate_text"])
-        parts = [c for c in (violation.confidence_vehicle, violation.confidence_light, violation.confidence_plate,
-                             violation.confidence_violation) if c is not None]
+        parts = [c for c in (violation.confidence_vehicle, violation.confidence_light, violation.confidence_plate)
+                 if c is not None]
         violation.confidence_overall = round(sum(parts) / len(parts), 1) if parts else None
         item["plate_updated"] = False
 
@@ -343,6 +342,74 @@ def get_sample_video():
     }
 
 
+FRAME_HEAD_MAX = 48 * 1024 * 1024
+FRAME_TAIL_MAX = 16 * 1024 * 1024
+
+
+def _make_sparse(f) -> None:
+    """Windows (NTFS) ghi số 0 thật vào phần giữa khi ghi quá cuối file: video 2 GB -> ghi 2 GB ra đĩa (~5 s).
+    Đánh dấu file thưa (sparse) thì phần giữa không chiếm đĩa. Linux / macOS tự để trống, không cần làm gì."""
+    if os.name != "nt":
+        return
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    fsctl_set_sparse = 0x000900C4
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                         wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+                                         wintypes.LPVOID]
+    returned = wintypes.DWORD()
+    kernel32.DeviceIoControl(msvcrt.get_osfhandle(f.fileno()), fsctl_set_sparse, None, 0, None, 0,
+                             ctypes.byref(returned), None)
+
+
+@router.post("/frame", dependencies=_AUTH, responses={200: {"content": {"image/jpeg": {}}}})
+async def frame_from_upload(
+    size: int = Form(..., ge=1, le=8 * 1024 ** 3, description="Kích thước đầy đủ của file video (byte)"),
+    name: str = Form("video.mp4", max_length=255),
+    head: UploadFile = File(..., description="Phần đầu file (tối đa 48 MB)"),
+    tail: Optional[UploadFile] = File(None, description="Phần cuối file (tối đa 16 MB)"),
+):
+    """
+    Khung hình của video người dùng VỪA CHỌN (chưa tải lên) khi trình duyệt không tự đọc được
+    (VD H.265 10-bit / HDR của iPhone, .avi, .mkv). Chỉ cần phần đầu + phần cuối file, không phải cả file:
+    ghép vào một file tạm đúng kích thước (phần giữa để trống) — khung đầu video nằm ở phần đầu, còn mục lục khung
+    (moov của MP4 / MOV) thường nằm ở phần cuối.
+    """
+    head_bytes = await head.read(FRAME_HEAD_MAX + 1)
+    tail_bytes = await tail.read(FRAME_TAIL_MAX + 1) if tail else b""
+    if len(head_bytes) > FRAME_HEAD_MAX or len(tail_bytes) > FRAME_TAIL_MAX or len(head_bytes) + len(tail_bytes) > size:
+        raise HTTPException(status_code=400, detail="Phần đầu / cuối file không hợp lệ")
+    ext = os.path.splitext(os.path.basename(name.replace("\\", "/")))[1].lower()
+    if ext not in ALLOWED_VIDEO_EXTS:
+        ext = ".mp4"
+    fd, path = tempfile.mkstemp(suffix=ext, prefix="frame_")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            _make_sparse(f)
+            f.write(head_bytes)
+            if tail_bytes:
+                f.seek(size - len(tail_bytes))
+                f.write(tail_bytes)
+            f.truncate(size)
+        jpg = video_frame_jpeg(path)
+    finally:
+        os.remove(path)
+    if jpg is None:
+        raise HTTPException(status_code=422, detail="Không đọc được khung hình nào từ video này")
+    return Response(content=jpg, media_type="image/jpeg")
+
+
+@router.get("/sample/frame", dependencies=_AUTH, responses={200: {"content": {"image/jpeg": {}}}})
+def get_sample_frame():
+    """1 khung hình của video mẫu -> làm nền vẽ vùng giám sát khi người dùng chọn "Dùng video mẫu"."""
+    jpg = video_frame_jpeg(_find_sample_video())
+    if jpg is None:
+        raise HTTPException(status_code=404, detail="Không có video mẫu trên máy chủ")
+    return Response(content=jpg, media_type="image/jpeg")
+
+
 @router.post("/start")
 async def start_analysis(
     background_tasks: BackgroundTasks,
@@ -364,6 +431,12 @@ async def start_analysis(
     location = db.get(Location, location_id)
     if location is None:
         raise HTTPException(status_code=400, detail=f"Địa điểm id={location_id} không tồn tại")
+    if not location.zones:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Địa điểm '{location.name}' chưa vẽ vùng giám sát (làn chờ, rẽ trái / đi thẳng / rẽ phải). "
+                   "Bấm 'Vẽ vùng' ở trang Phân tích video rồi phân tích lại.",
+        )
 
     if file and file.filename:
         # Chỉ lấy tên file (chặn path traversal) và kiểm tra định dạng
@@ -413,7 +486,6 @@ async def start_analysis(
         "message": f"Đã khởi chạy phân tích video AI cho file '{input_name}'",
         "task_id": task_id,
         "video_id": video.id,
-        "input_video_name": input_name,
         "location": video.location.name if video.location else None,
     }
 
@@ -557,7 +629,7 @@ def get_output_details(db: Session = Depends(get_db)):
     output_path = _output_file(task)
     meta = _video_meta(output_path) if output_path else {}
 
-    status_counts = dict(db.query(Violation.status, func.count(Violation.id)).group_by(Violation.status).all())
+    counts = violation_counts(db)
     type_counts = dict(
         db.query(ViolationType.name, func.count(Violation.id))
         .join(Violation, Violation.violation_type_id == ViolationType.id)
@@ -592,17 +664,15 @@ def get_output_details(db: Session = Depends(get_db)):
             "fps": meta.get("fps"),
             "total_frames": meta.get("total_frames", 0),
             "duration_seconds": meta.get("duration_sec", 0.0),
-            "video_stream_url": "/api/v1/analyze/video/output",
-            "static_video_url": task.output_video_path if task else None,
             "is_ready": bool(meta),
         },
         "detection_summary": {
             "vehicles_scanned": task.vehicles_scanned if task else 0,
             "legitimate_turns": task.legitimate_turns if task else 0,
-            "violations_detected": sum(status_counts.values()),
-            "unprocessed_count": status_counts.get("Chưa xử lý", 0),
-            "confirmed_count": status_counts.get("Đã xác nhận", 0),
-            "rejected_count": status_counts.get("Từ chối", 0),
+            "violations_detected": counts["total"],
+            "unprocessed_count": counts["pending"],
+            "confirmed_count": counts["confirmed"],
+            "rejected_count": counts["rejected"],
             "type_breakdown": type_counts,
         },
         "model_stats": model_stats,

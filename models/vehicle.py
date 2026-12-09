@@ -21,7 +21,3 @@ def detect_vehicle(image, track=True) -> list[Results]:
             **INFER_KW,
         )
     return as_results(result)
-
-
-def track_vehicle(image) -> list[Results]:
-    return detect_vehicle(image, track=True)

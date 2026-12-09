@@ -1,5 +1,5 @@
 # database/connection.py
-# Kết nối cơ sở dữ liệu Microsoft SQL Server (SSMS) qua pyodbc & SQLAlchemy
+# Kết nối Microsoft SQL Server (SSMS) qua pyodbc & SQLAlchemy — hệ thống chỉ dùng SQL Server
 import os
 import urllib.parse
 from dotenv import load_dotenv
@@ -8,10 +8,7 @@ from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 load_dotenv()
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
 # Cấu hình từ .env
-DB_TYPE = os.getenv("DB_TYPE", "mssql").lower()
 MSSQL_SERVER = os.getenv("MSSQL_SERVER", r"localhost\SQLEXPRESS")
 MSSQL_DATABASE = os.getenv("MSSQL_DATABASE", "traffic_ai_db")
 MSSQL_DRIVER = os.getenv("MSSQL_DRIVER", "ODBC Driver 17 for SQL Server")
@@ -19,59 +16,33 @@ MSSQL_TRUSTED = os.getenv("MSSQL_TRUSTED_CONNECTION", "yes").lower() == "yes"
 MSSQL_USER = os.getenv("MSSQL_USER", "")
 MSSQL_PASSWORD = os.getenv("MSSQL_PASSWORD", "")
 
-engine = None
-active_db_type = "sqlite"
+# Windows Authentication (mặc định của SSMS trên máy cục bộ) hoặc tài khoản SQL Server (VD sa)
+_auth = "Trusted_Connection=yes;" if MSSQL_TRUSTED else f"UID={MSSQL_USER};PWD={MSSQL_PASSWORD};"
+_conn_str = (
+    f"DRIVER={{{MSSQL_DRIVER}}};SERVER={MSSQL_SERVER};DATABASE={MSSQL_DATABASE};"
+    f"{_auth}TrustServerCertificate=yes;"
+)
+engine = create_engine(
+    f"mssql+pyodbc:///?odbc_connect={urllib.parse.quote_plus(_conn_str)}",
+    pool_size=10,
+    max_overflow=20,
+    pool_pre_ping=True,
+    pool_recycle=3600,
+)
 
-if DB_TYPE in ["mssql", "sqlserver"]:
-    try:
-        # Xây dựng chuỗi kết nối ODBC cho Microsoft SQL Server (SSMS)
-        if MSSQL_TRUSTED:
-            # Dùng Windows Authentication (mặc định của SSMS trên máy cục bộ)
-            conn_str = (
-                f"DRIVER={{{MSSQL_DRIVER}}};"
-                f"SERVER={MSSQL_SERVER};"
-                f"DATABASE={MSSQL_DATABASE};"
-                f"Trusted_Connection=yes;"
-                f"TrustServerCertificate=yes;"
-            )
-        else:
-            # Dùng tài khoản SQL Server Authentication (ví dụ sa)
-            conn_str = (
-                f"DRIVER={{{MSSQL_DRIVER}}};"
-                f"SERVER={MSSQL_SERVER};"
-                f"DATABASE={MSSQL_DATABASE};"
-                f"UID={MSSQL_USER};"
-                f"PWD={MSSQL_PASSWORD};"
-                f"TrustServerCertificate=yes;"
-            )
-
-        params = urllib.parse.quote_plus(conn_str)
-        engine = create_engine(
-            f"mssql+pyodbc:///?odbc_connect={params}",
-            pool_size=10,
-            max_overflow=20,
-            pool_pre_ping=True,
-            pool_recycle=3600,
-        )
-
-        with engine.connect() as conn:
-            db_name = conn.execute(text("SELECT DB_NAME()")).scalar()
-            print(f"✅ Đã kết nối thành công tới Microsoft SQL Server (SSMS): `{db_name}` trên `{MSSQL_SERVER}`")
-        active_db_type = "mssql"
-
-    except Exception as e:
-        print(f"⚠️ Không thể kết nối SQL Server ({e}).")
-        print("🔄 Tự động chuyển sang sử dụng SQLite dự phòng...")
-        engine = None
-
-if engine is None:
-    sqlite_path = os.getenv("SQLITE_PATH", os.path.join(BASE_DIR, "traffic_ai.db"))
-    engine = create_engine(
-        f"sqlite:///{sqlite_path}",
-        connect_args={"check_same_thread": False},
-    )
-    active_db_type = "sqlite"
-    print(f"ℹ️ Đang sử dụng SQLite: {sqlite_path}")
+# Kiểm tra kết nối ngay khi khởi động: không kết nối được thì DỪNG kèm hướng dẫn (không lặng lẽ chạy CSDL khác)
+try:
+    with engine.connect() as conn:
+        db_name = conn.execute(text("SELECT DB_NAME()")).scalar()
+except Exception as e:
+    raise RuntimeError(
+        f"Không kết nối được SQL Server `{MSSQL_SERVER}`, CSDL `{MSSQL_DATABASE}`.\n"
+        "  - Dịch vụ SQL Server đã chạy chưa? (services.msc -> SQL Server (SQLEXPRESS))\n"
+        "  - Đã tạo CSDL bằng database/traffic_ai_schema.sql chưa?\n"
+        f"  - Đã cài `{MSSQL_DRIVER}` chưa? Kiểm tra MSSQL_* trong file .env\n"
+        f"Lỗi gốc: {e}"
+    ) from e
+print(f"✅ Đã kết nối SQL Server: `{db_name}` trên `{MSSQL_SERVER}`")
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 class Base(DeclarativeBase):

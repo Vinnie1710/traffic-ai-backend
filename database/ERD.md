@@ -1,6 +1,7 @@
 # Traffic AI – Thiết kế Cơ sở dữ liệu
 
-Chưa có dữ liệu camera, nên **nguồn dữ liệu là video được upload** (`videos`). Bảng `cameras` được để sẵn chỗ cho sau này (nét đứt trong sơ đồ): khi có camera chỉ cần tạo bảng `cameras` và thêm cột `videos.camera_id` (cho phép NULL), các bảng khác giữ nguyên.
+Nguồn dữ liệu là **video được upload** (`videos`), mỗi video gắn với một địa điểm (`locations`) — địa điểm lưu luôn
+các vùng giám sát của camera (`zones`).
 
 ## Sơ đồ ERD
 
@@ -10,8 +11,6 @@ erDiagram
     USERS ||--o{ VIDEOS : "upload"
     USERS |o--o{ VIOLATION_REVIEWS : "duyệt"
     LOCATIONS |o--o{ VIDEOS : "quay tại"
-    LOCATIONS ||--o{ CAMERAS : "lắp đặt (tương lai)"
-    CAMERAS |o..o{ VIDEOS : "ghi hình (tương lai)"
     VIDEOS ||--o{ ANALYSIS_TASKS : "được phân tích"
     ANALYSIS_TASKS ||--o{ TASK_MODEL_STATS : "thống kê mô hình"
     ANALYSIS_TASKS ||--o{ VIOLATIONS : "phát hiện"
@@ -40,13 +39,7 @@ erDiagram
         nvarchar address
         float latitude
         float longitude
-    }
-    CAMERAS {
-        int id PK
-        int location_id FK
-        nvarchar name
-        nvarchar stream_url
-        varchar status
+        nvarchar zones "JSON làn chờ + vùng ra trái / thẳng / phải"
     }
     VIDEOS {
         int id PK
@@ -90,7 +83,7 @@ erDiagram
     }
     VIOLATION_TYPES {
         int id PK
-        varchar code UK "RED_LIGHT | STOP_LINE | NO_HELMET"
+        varchar code UK "RED_LIGHT | STOP_LINE"
         nvarchar name UK
         nvarchar description
     }
@@ -111,7 +104,6 @@ erDiagram
         float confidence_vehicle
         float confidence_light
         float confidence_plate
-        float confidence_violation
         nvarchar status "Chưa xử lý | Đã xác nhận | Từ chối"
         nvarchar evidence_image
         nvarchar plate_crop_image
@@ -137,7 +129,7 @@ erDiagram
 | `users` – `videos` | 1 – n | Một cán bộ upload nhiều video |
 | `locations` – `videos` | 1 – n | Nhiều video quay tại cùng một địa điểm |
 | `videos` – `analysis_tasks` | 1 – n | Một video có thể phân tích nhiều lần (ví dụ khi đổi tham số hoặc mô hình) |
-| `analysis_tasks` – `task_model_stats` | 1 – n | Mỗi lần phân tích lưu số liệu của 5 mô hình phát hiện (phương tiện, đèn, mũ, biển số, vạch dừng); mô hình OCR ký tự chạy trên ảnh biển số nên không có dòng riêng |
+| `analysis_tasks` – `task_model_stats` | 1 – n | Mỗi lần phân tích lưu số liệu của 3 mô hình phát hiện (phương tiện, đèn giao thông, biển số); mô hình OCR ký tự chạy trên ảnh biển số nên không có dòng riêng |
 | `analysis_tasks` – `violations` | 1 – n | Mỗi lần phân tích phát hiện nhiều vi phạm |
 | `violation_types` – `violations` | 1 – n | Danh mục chuẩn hóa loại vi phạm |
 | `violations` – `violation_reviews` | 1 – n | Mỗi lần đổi trạng thái hồ sơ được ghi lại |
@@ -151,7 +143,6 @@ erDiagram
 - **Toàn vẹn dữ liệu:** `status` và `role` có ràng buộc `CHECK`, các khóa ngoại đều được khai báo.
 - **Không giữ kết quả dở dang:** lần phân tích bị huỷ, thất bại hoặc bị gián đoạn do tắt server thì vi phạm, ảnh và video kết quả của lần đó bị xoá; chỉ giữ bản ghi `analysis_tasks` cùng `error_message`.
 - **Tài khoản tự đăng ký** được tạo với `is_active = 0`, quản trị viên kích hoạt rồi mới đăng nhập được.
-- **Không mất dữ liệu cũ:** bảng cấu trúc cũ được đổi tên thành `*_legacy`. `server.py` chuyển dữ liệu sang bảng mới khi khởi động.
 
 ## Vẽ ERD
 

@@ -24,7 +24,7 @@ SQLAlchemy==2.1.8
 pyodbc==5.5.0                   # kết nối Microsoft SQL Server
 
 # ── AI / thị giác máy tính ───────────────────────────────
-ultralytics==8.4.182            # YOLO (6 mô hình) + ByteTrack
+ultralytics==8.4.182            # YOLO (phương tiện, đèn, biển số, ký tự biển số) + ByteTrack
 lap==0.5.13                     # thuật toán ghép cặp cho ByteTrack (tracking xe)
 opencv-python==5.0.0.93
 numpy==2.5.4

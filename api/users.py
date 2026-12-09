@@ -45,7 +45,7 @@ def _get_or_404(db: Session, user_id: int) -> User:
 
 
 def _active_admin_count(db: Session) -> int:
-    return db.query(func.count(User.id)).filter(User.role == "admin", User.is_active.is_(True)).scalar()
+    return db.query(func.count(User.id)).filter(User.role == "admin", User.is_active == True).scalar()  # noqa: E712
 
 
 @router.get("", response_model=List[UserAdminResponse])

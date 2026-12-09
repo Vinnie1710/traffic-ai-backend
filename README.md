@@ -1,12 +1,13 @@
 # Traffic AI — Backend
 
 API FastAPI và pipeline AI phát hiện vi phạm giao thông từ video camera ngã tư:
-**vượt đèn đỏ** (theo quỹ đạo xe qua vạch dừng), **không dừng đúng vạch**, **không đội mũ bảo hiểm**,
+**vượt đèn đỏ** (xe qua vạch dừng rồi vào vùng ra của hướng bị cấm) và **không dừng đúng vạch khi đèn đỏ**,
 kèm **đọc biển số**. Giao diện web ở repo `traffic-ai-frontend` (Angular).
 
 ## Cài đặt
 
-Yêu cầu: Python 3.14, Microsoft SQL Server + *ODBC Driver 17/18 for SQL Server* (không kết nối được thì tự dùng SQLite).
+Yêu cầu: Python 3.14, Microsoft SQL Server + *ODBC Driver 17/18 for SQL Server*. Không kết nối được SQL Server thì
+server dừng và in hướng dẫn kiểm tra.
 
 ```powershell
 python -m venv .venv
@@ -23,8 +24,9 @@ Tạo CSDL: mở `database/traffic_ai_schema.sql` trong SSMS và chạy (F5). Se
 ## Chạy
 
 ```powershell
-python server.py                      # API tại http://localhost:8000, tài liệu API: /docs
-python main.py "video.mp4" out.mp4    # phân tích 1 video từ dòng lệnh, không cần CSDL
+python server.py                      # API tại http://localhost:8000, tài liệu API: /docs (tự khởi động lại khi sửa code)
+python server.py --no-reload          # không tự khởi động lại: sửa code không làm hỏng lần phân tích đang chạy
+python main.py "video.mp4" out.mp4 --zones vung_ra.json   # phân tích 1 video từ dòng lệnh, không cần CSDL
 ```
 
 **Lần khởi động đầu tiên** tạo tài khoản quản trị `ADMIN_EMAIL` (mặc định `admin@gmail.com`). Mật khẩu lấy từ
@@ -38,12 +40,12 @@ quản trị còn dùng mật khẩu `123456` của phiên bản cũ.
 
 | Biến | Ý nghĩa |
 |---|---|
-| `DB_TYPE`, `MSSQL_*` | Kết nối SQL Server (xem `.env.example`) |
+| `MSSQL_*` | Kết nối SQL Server (xem `.env.example`) |
 | `AI_DEVICE` | `auto` / `cpu` / `cuda` / `0` |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Tài khoản quản trị đầu tiên |
 | `AUTO_APPROVE_REGISTRATION` | `1`: tài khoản đăng ký được kích hoạt ngay |
 | `SAMPLE_VIDEO` | Video cho nút *Dùng video mẫu* (mặc định tìm `sample.mp4`, `21s_vidnew.mov` trong thư mục backend) |
-| `VEHICLE_WEIGHTS`, `TRAFFIC_LIGHT_WEIGHTS`, `HELMET_WEIGHTS`, `LICENSE_PLATE_WEIGHTS`, `STOP_LINE_WEIGHTS`, `OCR_WEIGHTS` | Đổi file trọng số (mặc định `weights_demo/*.pt`) |
+| `VEHICLE_WEIGHTS`, `COMBINED_WEIGHTS` (đèn giao thông), `LICENSE_PLATE_WEIGHTS`, `OCR_WEIGHTS` | Đổi file trọng số (mặc định `weights_demo/*.pt`) |
 | `CORS_ORIGINS`, `CROSS_SITE_COOKIE` | Khi frontend ở tên miền khác (VD Vercel + Cloudflare Tunnel) |
 
 ## Cấu trúc
@@ -53,22 +55,27 @@ server.py            Khởi tạo CSDL, middleware bảo vệ /static, đăng k�
 main.py              Chạy pipeline trên 1 video từ dòng lệnh
 api/                 Các endpoint: auth, users (admin), analyze, violations (+ xuất Excel/PDF), locations, statistics, system
 database/            Model SQLAlchemy, schema T-SQL, ERD, migrate dữ liệu cũ, seed
-models/              Bọc 6 mô hình YOLO; models/weights.py là nơi duy nhất khai báo file trọng số
-utils/pipeline.py    Xử lý 1 khung hình (dùng chung cho main.py và API)
-utils/traffic_violation.py   Quỹ đạo xe + đối chiếu đèn tại thời điểm qua vạch
-utils/helmet_violation.py    Bỏ phiếu nhiều khung hình cho lỗi không đội mũ
+models/              4 mô hình YOLO (phương tiện, đèn giao thông, biển số, OCR ký tự biển số); models/weights.py là nơi duy nhất khai báo file trọng số
+utils/pipeline.py    Xử lý 1 khung hình (dùng chung cho main.py và API); video > 37 fps chỉ xử lý ~25 khung/giây
+utils/traffic_violation.py   Xe rời làn chờ (= qua vạch) -> vào vùng ra nào -> đối chiếu đèn lúc qua vạch
 utils/violation_sidebar.py   Bình chọn biển số + thanh bên trên video kết quả
 utils/labels.py      Nhãn loại xe / loại vi phạm dùng chung
+training/            Notebook Kaggle huấn luyện thêm OCR biển số trên biển Việt Nam (finetune_ocr_bien_so_vn.ipynb)
 ```
 
 ### Quy tắc vượt đèn đỏ
 
-Chỉ xét xe đi từ phía làn chờ (ROI dưới) qua vạch dừng. Hướng đi (thẳng / rẽ trái / rẽ phải) được xác định từ quỹ
-đạo trong tối đa 5 giây, rồi đối chiếu với **đèn tại lúc xe qua vạch**. Đèn mới chuyển đỏ sau khi xe đã vào giao lộ
-không tạo vi phạm.
+Mỗi địa điểm phải **vẽ vùng giám sát** trên một khung hình của camera ở trang *Địa điểm → Vẽ vùng* trước khi phân
+tích video: **làn chờ** (xe nào được theo dõi) và **lối ra** rẽ trái / đi thẳng / rẽ phải. Chi tiết thuật toán: [utils/traffic_violation.md](utils/traffic_violation.md).
+
+Chỉ xét xe đi từ vùng làn chờ ra giao lộ. Mép trên của làn chờ chính là vạch dừng (phải vẽ đúng trên vạch sơn):
+không dùng AI phát hiện vạch, xe **rời khỏi làn chờ** là đã qua vạch. Hướng đi xác định theo vùng, **vùng rẽ được ưu tiên**: xe vào vùng
+Rẽ trái / Rẽ phải là rẽ; xe đi hết vùng Đi thẳng (phần giao lộ phía trước) mà không vào vùng rẽ là đi thẳng. Hướng
+đi được đối chiếu với **đèn tại lúc xe qua vạch**; đèn mới chuyển đỏ sau khi xe đã vào giao lộ không tạo vi phạm.
 
 - Đi thẳng chỉ bị cấm khi **đèn tròn đỏ**.
 - Rẽ trái / phải: được phép khi có mũi tên xanh của hướng đó, bị cấm khi có mũi tên đỏ của hướng đó, ngoài ra theo đèn tròn.
-- Khung hình mô hình không thấy đèn nào thì giữ trạng thái đèn gần nhất tối đa 1 giây.
+- Qua vạch khi đèn đỏ rồi đứng yên quá 5 giây: lỗi *không dừng đúng vạch*.
+- Xe mất dấu trước khi vào vùng ra: chỉ kết luận vi phạm khi đèn lúc qua vạch cấm **mọi** hướng.
 
 Lần phân tích bị huỷ, thất bại hoặc gián đoạn (tắt server) sẽ bị xoá kết quả dở dang; chỉ giữ bản ghi trong lịch sử.

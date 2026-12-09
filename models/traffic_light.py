@@ -1,4 +1,22 @@
 # models/traffic_light.py
-# Đèn giao thông nay lấy từ mô hình GỘP 3 loại (models/combined.py, weights_demo/3loaivpgt.pt).
-# Giữ module này để code cũ "from models.traffic_light import ..." vẫn chạy; không nạp file weights riêng nữa.
-from models.combined import detect_traffic_light, model  # noqa: F401
+# Đèn giao thông từ mô hình YOLO GỘP (weights_demo/3loaivpgt.pt). Mô hình này còn có lớp khác (stop_line, helmet...)
+# nhưng hệ thống chỉ dùng 9 lớp đèn: green/red/yellow + _light / _left_arrow / _right_arrow.
+# Lọc ngay khi dự đoán (tham số classes) -> kết quả chỉ chứa đèn.
+from ultralytics import YOLO
+from ultralytics.engine.results import Results
+
+from models.weights import TRAFFIC_LIGHT_WEIGHTS
+from models.yolo_types import INFER_KW, as_results
+
+model = YOLO(TRAFFIC_LIGHT_WEIGHTS)
+
+CLASSES = [
+    "green_left_arrow", "green_light", "green_right_arrow",
+    "red_left_arrow", "red_light", "red_right_arrow",
+    "yellow_left_arrow", "yellow_light", "yellow_right_arrow",
+]
+_CLASS_IDS = [i for i, name in model.names.items() if name in CLASSES]
+
+
+def detect_traffic_light(image, conf=0.25) -> list[Results]:
+    return as_results(model.predict(source=image, conf=conf, classes=_CLASS_IDS, verbose=False, **INFER_KW))
