@@ -135,10 +135,11 @@ class TrafficViolationTracker:
         {'bottom': [[x, y], ...], 'left': ..., 'straight': ..., 'right': ...}."""
         self.fps = max(float(fps), 1.0)
         self.zones = zones_to_pixels(zones, *frame_size)                # để vẽ
-        self.bottom = self.zones.get("bottom")
+        bottom = self.zones.get("bottom")
         self.exits = {k: p for k, p in self.zones.items() if k in ZONE_DIRECTIONS}
-        if self.bottom is None or not self.exits:
+        if bottom is None or not self.exits:
             raise ValueError("Địa điểm chưa vẽ đủ vùng: cần làn chờ và ít nhất một vùng ra")
+        self.bottom: np.ndarray = bottom                                # đa giác làn chờ (pixel), luôn có
         self.observe_seconds = float(observe_seconds)
         self.max_observe_frames = max(int(self.fps * self.observe_seconds), 20)
         self.lost_frames = max(int(self.fps * LOST_SEC), 10)
