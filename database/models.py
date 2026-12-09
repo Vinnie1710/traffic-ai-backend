@@ -48,8 +48,6 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False, default=_now)
 
-    videos: Mapped[list[Video]] = relationship(back_populates="uploader")
-    reviews: Mapped[list[ViolationReview]] = relationship(back_populates="reviewer")
     sessions: Mapped[list[UserSession]] = relationship(back_populates="user", cascade="all, delete-orphan")
 
 
@@ -84,8 +82,6 @@ class Location(Base):
     zones: Mapped[Optional[str]] = mapped_column(Unicode(), nullable=True)
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False, default=_now)
 
-    videos: Mapped[list[Video]] = relationship(back_populates="location")
-
 
 class Video(Base):
     """File video đầu vào (upload hoặc video mẫu) - đóng vai trò nguồn dữ liệu thay camera."""
@@ -105,9 +101,7 @@ class Video(Base):
     recorded_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime, nullable=True)  # Thời điểm quay
     uploaded_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False, default=_now)
 
-    location: Mapped[Optional[Location]] = relationship(back_populates="videos")
-    uploader: Mapped[Optional[User]] = relationship(back_populates="videos")
-    tasks: Mapped[list[AnalysisTask]] = relationship(back_populates="video")
+    location: Mapped[Optional[Location]] = relationship()
 
 
 class AnalysisTask(Base):
@@ -138,9 +132,8 @@ class AnalysisTask(Base):
     started_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime, nullable=True)
 
-    video: Mapped[Video] = relationship(back_populates="tasks")
+    video: Mapped[Video] = relationship()
     model_stats: Mapped[list[TaskModelStat]] = relationship(back_populates="task", cascade="all, delete-orphan")
-    violations: Mapped[list[Violation]] = relationship(back_populates="task")
 
 
 class TaskModelStat(Base):
@@ -164,8 +157,6 @@ class ViolationType(Base):
     code: Mapped[str] = mapped_column(String(30), unique=True, nullable=False)   # 'RED_LIGHT', 'STOP_LINE'
     name: Mapped[str] = mapped_column(Unicode(100), unique=True, nullable=False) # 'Vượt đèn đỏ', ...
     description: Mapped[Optional[str]] = mapped_column(Unicode(255), nullable=True)
-
-    violations: Mapped[list[Violation]] = relationship(back_populates="violation_type")
 
 
 class Violation(Base):
@@ -205,8 +196,8 @@ class Violation(Base):
     subject_crop_image: Mapped[Optional[str]] = mapped_column(Unicode(255), nullable=True)
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False, default=_now)
 
-    task: Mapped[AnalysisTask] = relationship(back_populates="violations")
-    violation_type: Mapped[ViolationType] = relationship(back_populates="violations")
+    task: Mapped[AnalysisTask] = relationship()
+    violation_type: Mapped[ViolationType] = relationship()
     reviews: Mapped[list[ViolationReview]] = relationship(
         back_populates="violation", cascade="all, delete-orphan", order_by="ViolationReview.reviewed_at",
     )
@@ -225,7 +216,7 @@ class ViolationReview(Base):
     reviewed_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False, default=_now)
 
     violation: Mapped[Violation] = relationship(back_populates="reviews")
-    reviewer: Mapped[Optional[User]] = relationship(back_populates="reviews")
+    reviewer: Mapped[Optional[User]] = relationship()
 
 
 # Dùng biểu thức IN thay vì chuỗi SQL để SQLAlchemy tự sinh literal đúng dialect

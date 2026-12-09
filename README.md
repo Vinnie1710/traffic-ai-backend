@@ -45,7 +45,7 @@ quản trị còn dùng mật khẩu `123456` của phiên bản cũ.
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Tài khoản quản trị đầu tiên |
 | `AUTO_APPROVE_REGISTRATION` | `1`: tài khoản đăng ký được kích hoạt ngay |
 | `SAMPLE_VIDEO` | Video cho nút *Dùng video mẫu* (mặc định tìm `sample.mp4`, `21s_vidnew.mov` trong thư mục backend) |
-| `VEHICLE_WEIGHTS`, `COMBINED_WEIGHTS` (đèn giao thông), `LICENSE_PLATE_WEIGHTS`, `OCR_WEIGHTS` | Đổi file trọng số (mặc định trong `weights_demo/`; OCR là file `.onnx`) |
+| `VEHICLE_WEIGHTS`, `COMBINED_WEIGHTS` (đèn giao thông), `LICENSE_PLATE_WEIGHTS`, `OCR_WEIGHTS` | Đổi file trọng số (mặc định trong `weights/`; OCR là file `.onnx`) |
 | `CORS_ORIGINS`, `CROSS_SITE_COOKIE` | Khi frontend ở tên miền khác (VD Vercel + Cloudflare Tunnel) |
 
 ## Cấu trúc
@@ -54,12 +54,15 @@ quản trị còn dùng mật khẩu `123456` của phiên bản cũ.
 server.py            Khởi tạo CSDL, middleware bảo vệ /static, đăng ký router
 main.py              Chạy pipeline trên 1 video từ dòng lệnh
 api/                 Các endpoint: auth, users (admin), analyze, violations (+ xuất Excel/PDF), locations, statistics, system
-database/            Model SQLAlchemy, schema T-SQL, ERD, migrate dữ liệu cũ, seed
+api/analysis_runner.py   Chạy 1 lần phân tích video ở nền: đọc video -> pipeline -> lưu vi phạm, ảnh bằng chứng, video kết quả
+database/            Model SQLAlchemy, schema T-SQL, ERD, tài khoản (accounts.py), truy vấn dùng chung (lookups.py), seed, thêm cột mới
 models/              3 mô hình YOLO (phương tiện, đèn giao thông, dò biển số) + OCR biển số (fast-plate-ocr, ONNX chạy bằng PyTorch);
                      models/weights.py là nơi duy nhất khai báo file trọng số
 utils/pipeline.py    Xử lý 1 khung hình (dùng chung cho main.py và API); video > 37 fps chỉ xử lý ~25 khung/giây
 utils/traffic_violation.py   Xe rời làn chờ (= qua vạch) -> vào vùng ra nào -> đối chiếu đèn lúc qua vạch
-utils/violation_sidebar.py   Bình chọn biển số + thanh bên trên video kết quả
+utils/plate_reader.py        Đọc biển số từng xe qua nhiều khung hình (dò biển + OCR) rồi bình chọn biển đúng nhất
+utils/violation_sidebar.py   Hồ sơ vi phạm của lần phân tích + vẽ thanh bên trên video kết quả
+utils/draw_style.py          Bảng màu + hình vẽ dùng chung cho thanh bên và bảng thống kê trên video
 utils/labels.py      Nhãn loại xe / loại vi phạm dùng chung
 training/            Notebook Kaggle huấn luyện thêm OCR biển số trên biển Việt Nam (finetune_ocr_bien_so_vn.ipynb)
 ```

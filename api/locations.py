@@ -42,6 +42,11 @@ def _to_response(loc: Location, videos: dict, violations: dict) -> LocationRespo
     )
 
 
+def _respond(db: Session, loc: Location) -> LocationResponse:
+    """1 địa điểm -> LocationResponse kèm số video / vi phạm."""
+    return _to_response(loc, *_counts(db))
+
+
 def _get_or_404(db: Session, location_id: int) -> Location:
     loc = db.get(Location, location_id)
     if not loc:
@@ -67,9 +72,7 @@ def list_locations(db: Session = Depends(get_db)):
 
 @router.get("/{location_id}", response_model=LocationResponse)
 def get_location(location_id: int, db: Session = Depends(get_db)):
-    loc = _get_or_404(db, location_id)
-    videos, violations = _counts(db)
-    return _to_response(loc, videos, violations)
+    return _respond(db, _get_or_404(db, location_id))
 
 
 @router.post("", response_model=LocationResponse, status_code=status.HTTP_201_CREATED)
@@ -90,8 +93,7 @@ def update_location(location_id: int, payload: LocationUpdate, db: Session = Dep
         setattr(loc, field, value)
     db.commit()
     db.refresh(loc)
-    videos, violations = _counts(db)
-    return _to_response(loc, videos, violations)
+    return _respond(db, loc)
 
 
 @router.put("/{location_id}/zones", response_model=LocationResponse)
@@ -101,8 +103,7 @@ def update_zones(location_id: int, payload: LocationZones, db: Session = Depends
     loc.zones = json.dumps(payload.model_dump(exclude_none=True))
     db.commit()
     db.refresh(loc)
-    videos, violations = _counts(db)
-    return _to_response(loc, videos, violations)
+    return _respond(db, loc)
 
 
 @router.delete("/{location_id}/zones", response_model=LocationResponse)
@@ -112,8 +113,7 @@ def delete_zones(location_id: int, db: Session = Depends(get_db)):
     loc.zones = None
     db.commit()
     db.refresh(loc)
-    videos, violations = _counts(db)
-    return _to_response(loc, videos, violations)
+    return _respond(db, loc)
 
 
 def video_frame_jpeg(path: str) -> bytes | None:

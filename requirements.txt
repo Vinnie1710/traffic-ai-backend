@@ -29,7 +29,7 @@ lap==0.5.13                     # thuật toán ghép cặp cho ByteTrack (track
 opencv-python==5.0.0.93
 numpy==2.5.4
 pillow==13.0.0
-onnx==1.23.2                    # đọc file mô hình OCR biển số (weights_demo/cct_s_v2_global.onnx)
+onnx==1.23.2                    # đọc file mô hình OCR biển số (weights/cct_s_v2_global.onnx)
 onnx2torch==1.5.15              # chạy mô hình OCR đó bằng PyTorch (GPU)
 
 # ── Xuất báo cáo ─────────────────────────────────────────

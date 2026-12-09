@@ -1,5 +1,5 @@
 # models/traffic_light.py
-# Đèn giao thông từ mô hình YOLO GỘP (weights_demo/3loaivpgt.pt). Mô hình này còn có lớp khác (stop_line, helmet...)
+# Đèn giao thông từ mô hình YOLO GỘP (weights/3loaivpgt.pt). Mô hình này còn có lớp khác (stop_line, helmet...)
 # nhưng hệ thống chỉ dùng 9 lớp đèn: green/red/yellow + _light / _left_arrow / _right_arrow.
 # Lọc ngay khi dự đoán (tham số classes) -> kết quả chỉ chứa đèn.
 from ultralytics import YOLO

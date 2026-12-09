@@ -10,7 +10,7 @@ from api.deps import (
     MEDIA_COOKIE, create_session, get_current_session, get_current_user, login_limiter,
 )
 from database.connection import get_db
-from database.lookups import AUTO_APPROVE_REGISTRATION, hash_password, verify_password
+from database.accounts import AUTO_APPROVE_REGISTRATION, hash_password, verify_password
 from database.models import User, UserSession
 from schemas.auth import (
     ChangePasswordRequest, LoginRequest, LoginResponse, RegisterRequest, UserResponse,
@@ -25,9 +25,7 @@ _LOGIN_FAILED = "Email hoặc mật khẩu không đúng"
 
 
 def _user_response(u: User) -> UserResponse:
-    return UserResponse(
-        id=u.id, email=u.email, full_name=u.full_name, role=u.role, created_at=u.created_at, is_active=u.is_active,
-    )
+    return UserResponse.model_validate(u, from_attributes=True)
 
 
 # Frontend và backend KHÁC tên miền (VD: frontend trên Vercel, backend qua Cloudflare Tunnel):

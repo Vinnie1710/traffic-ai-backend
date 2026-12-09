@@ -2,8 +2,6 @@
 # Quản lý tài khoản - CHỈ quản trị viên. Thay cho "Quên mật khẩu" qua email (hệ thống chưa có máy chủ mail):
 # người dùng quên mật khẩu liên hệ admin -> admin đặt lại mật khẩu tạm.
 import datetime
-import secrets
-import string
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -12,15 +10,11 @@ from sqlalchemy.orm import Session
 
 from api.deps import require_admin
 from database.connection import get_db
-from database.lookups import hash_password
+from database.accounts import active_admin_count, hash_password, random_password
 from database.models import User, UserSession
 from schemas.auth import ResetPasswordResponse, UserAdminResponse, UserAdminUpdate
 
 router = APIRouter(prefix="/api/v1/users", tags=["Users (admin)"])
-
-# Bỏ các ký tự dễ nhầm (0/O, 1/l/I) để admin đọc mật khẩu tạm cho người dùng
-_TEMP_ALPHABET = "".join(c for c in string.ascii_letters + string.digits if c not in "0O1lI")
-
 
 def _active_sessions(db: Session) -> dict:
     now = datetime.datetime.now()
@@ -31,10 +25,10 @@ def _active_sessions(db: Session) -> dict:
 
 
 def _to_response(u: User, sessions: dict) -> UserAdminResponse:
-    return UserAdminResponse(
-        id=u.id, email=u.email, full_name=u.full_name, role=u.role, created_at=u.created_at,
-        is_active=u.is_active, active_sessions=sessions.get(u.id, 0),
-    )
+    """sessions: {user_id: số phiên đăng nhập còn hạn}."""
+    resp = UserAdminResponse.model_validate(u, from_attributes=True)
+    resp.active_sessions = sessions.get(u.id, 0)
+    return resp
 
 
 def _get_or_404(db: Session, user_id: int) -> User:
@@ -42,10 +36,6 @@ def _get_or_404(db: Session, user_id: int) -> User:
     if not user:
         raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản")
     return user
-
-
-def _active_admin_count(db: Session) -> int:
-    return db.query(func.count(User.id)).filter(User.role == "admin", User.is_active == True).scalar()  # noqa: E712
 
 
 @router.get("", response_model=List[UserAdminResponse])
@@ -67,7 +57,7 @@ def update_user(
     if user.id == admin.id and (payload.is_active is False or payload.role == "officer"):
         raise HTTPException(status_code=400, detail="Không thể tự khóa hoặc tự bỏ quyền quản trị của chính mình")
     losing_admin = user.role == "admin" and user.is_active and (payload.is_active is False or payload.role == "officer")
-    if losing_admin and _active_admin_count(db) <= 1:
+    if losing_admin and active_admin_count(db) <= 1:
         raise HTTPException(status_code=400, detail="Hệ thống phải còn ít nhất 1 quản trị viên đang hoạt động")
 
     if payload.role is not None:
@@ -87,7 +77,7 @@ def reset_password(user_id: int, db: Session = Depends(get_db), admin: User = De
     user = _get_or_404(db, user_id)
     if user.id == admin.id:
         raise HTTPException(status_code=400, detail="Hãy dùng chức năng Đổi mật khẩu cho tài khoản của chính mình")
-    temp = "".join(secrets.choice(_TEMP_ALPHABET) for _ in range(10))
+    temp = random_password(10)
     user.password_hash = hash_password(temp)
     db.query(UserSession).filter(UserSession.user_id == user.id).delete()
     db.commit()
