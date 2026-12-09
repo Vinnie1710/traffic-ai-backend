@@ -129,7 +129,7 @@ erDiagram
 | `users` – `videos` | 1 – n | Một cán bộ upload nhiều video |
 | `locations` – `videos` | 1 – n | Nhiều video quay tại cùng một địa điểm |
 | `videos` – `analysis_tasks` | 1 – n | Một video có thể phân tích nhiều lần (ví dụ khi đổi tham số hoặc mô hình) |
-| `analysis_tasks` – `task_model_stats` | 1 – n | Mỗi lần phân tích lưu số liệu của 3 mô hình phát hiện (phương tiện, đèn giao thông, biển số); mô hình OCR ký tự chạy trên ảnh biển số nên không có dòng riêng |
+| `analysis_tasks` – `task_model_stats` | 1 – n | Mỗi lần phân tích lưu số liệu của 3 mô hình phát hiện (phương tiện, đèn giao thông, biển số); mô hình OCR biển số chạy trên ảnh cắt biển số nên không có dòng riêng |
 | `analysis_tasks` – `violations` | 1 – n | Mỗi lần phân tích phát hiện nhiều vi phạm |
 | `violation_types` – `violations` | 1 – n | Danh mục chuẩn hóa loại vi phạm |
 | `violations` – `violation_reviews` | 1 – n | Mỗi lần đổi trạng thái hồ sơ được ghi lại |

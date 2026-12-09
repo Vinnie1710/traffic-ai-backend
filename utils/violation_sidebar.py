@@ -414,7 +414,8 @@ class ViolationSidebar:
     def _read_plate_now(self, v_bbox, frame, orig_frame):
         """Xe vi phạm chưa có biển số bình chọn: dò biển ở đuôi xe ngay lúc này (chỉ nhận biển THUỘC xe này) rồi OCR.
         Không thấy biển -> ("", None): hồ sơ tạm ghi ID-xxx; biển số còn được cập nhật tiếp
-        (refresh_violation_plates) khi xe đi gần camera hơn."""
+        (refresh_violation_plates) khi xe đi gần camera hơn. Không OCR cả đuôi xe: mô hình OCR chỉ đọc ảnh cắt sát
+        biển số, đưa cả đuôi xe vào sẽ ra chuỗi rác."""
         if v_bbox is None or v_bbox[3] >= frame.shape[0] - BOTTOM_EDGE_PX:
             return "", None                  # xe chạm mép dưới: phần đuôi (biển số) đang bị cắt
         src, sx, sy = self._source(frame, orig_frame)

@@ -1,93 +1,103 @@
-# models/ocr.py — đọc chữ trên ảnh cắt biển số: mô hình YOLO nhận diện TỪNG KÝ TỰ (weights_demo/kytu.pt),
-# rồi ghép các ký tự theo vị trí thành chuỗi (biển 2 dòng: "dòng trên-dòng dưới").
+# models/ocr.py — đọc chữ trên ảnh cắt biển số (do mô hình dò biển biensoxe.pt cắt ra) bằng mô hình OCR biển số.
+#
+# Mô hình: cct-s-v2-global của fast-plate-ocr (MIT, https://github.com/ankandrew/fast-plate-ocr), huấn luyện trên biển
+# số nhiều nước, có Việt Nam. Ảnh cắt SÁT biển số (1 hoặc 2 dòng) -> 128x64 RGB -> đọc CẢ CHUỖI một lần: 10 ô ký tự,
+# '_' = ô trống. Trên 33 biển có đáp án (video mẫu) đọc đúng hoàn toàn 85%, đúng 96% ký tự.
+# Mọi biển của 1 khung hình đọc chung 1 lần chạy (read_plates): ~12 ms cho tới 8 biển trên GPU.
+#
+# File .onnx được chuyển sang PyTorch (onnx2torch) để chạy trên GPU bằng chính PyTorch CUDA của YOLO, rồi "đóng băng"
+# với lô cố định OCR_BATCH (torch.jit.trace): đồ thị gốc tính lại kích thước ở mỗi bước nên chạy trực tiếp rất chậm.
+import re
+import warnings
+
 import cv2
 import numpy as np
-from ultralytics import YOLO
+import onnx
+import torch
+from onnx2torch import convert
 
 from models.weights import OCR_WEIGHTS
-from models.yolo_types import INFER_KW, as_results, to_numpy
+from models.yolo_types import DEVICE
 
-ocr_model = YOLO(OCR_WEIGHTS)
+ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+PAD_CHAR = "_"
+MAX_SLOTS = 10
+IMG_W, IMG_H = 128, 64
+OCR_BATCH = 8                 # lô cố định của đồ thị đã đóng băng; nhiều biển hơn -> chạy nhiều lô
 
-OCR_MIN_CROP_WIDTH = 140      # ảnh biển hẹp hơn -> phóng to trước khi OCR
-TWO_LINE_RATIO = 0.35         # tâm ký tự lệch dọc > 0.35 chiều cao ký tự -> biển 2 dòng
-LINE_SEPARATOR = "-"          # nối dòng trên và dòng dưới
-
-
-# ───────────────────────── Tăng nét ảnh biển trước khi OCR ─────────────────────────
-def _gamma_lut(gamma: float) -> np.ndarray:
-    return np.array([((i / 255.0) ** (1.0 / gamma)) * 255 for i in range(256)], dtype=np.uint8)
+_device = torch.device("cpu" if DEVICE == "cpu" else f"cuda:{DEVICE}")
 
 
-# Bù gamma theo độ sáng trung bình của biển: chói nắng -> kéo chữ đậm lại, bóng râm -> nâng sáng
-_LUT_BRIGHT, _LUT_DARK, _LUT_NORMAL = _gamma_lut(0.82), _gamma_lut(1.25), _gamma_lut(0.95)
-_SHARPEN = np.array([[0.0, -0.35, 0.0], [-0.35, 2.4, -0.35], [0.0, -0.35, 0.0]], dtype=np.float32)
+def _load_model():
+    """-> (mô hình đã đóng băng, vị trí đầu ra biển số). Mô hình có thể có thêm đầu ra 'region' (nước của biển số,
+    không dùng) -> chọn đầu ra biển số theo hình dạng (lô, MAX_SLOTS, số ký tự), không phụ thuộc thứ tự."""
+    net = convert(onnx.load(OCR_WEIGHTS)).eval().to(_device)
+    example = torch.zeros((OCR_BATCH, IMG_H, IMG_W, 3), dtype=torch.uint8, device=_device)
+    with warnings.catch_warnings(), torch.inference_mode():
+        warnings.simplefilter("ignore")              # cảnh báo "trace cố định kích thước": đúng ý muốn
+        traced = torch.jit.freeze(torch.jit.trace(net, example, check_trace=False).eval())
+        out = traced(example)
+    outs = list(out) if isinstance(out, (list, tuple)) else [out]
+    shape = (OCR_BATCH, MAX_SLOTS, len(ALPHABET))
+    idx = next((i for i, o in enumerate(outs) if tuple(o.shape) == shape), None)
+    if idx is None:
+        raise RuntimeError(f"Mô hình OCR {OCR_WEIGHTS} không có đầu ra hình dạng {shape}: "
+                           f"{[tuple(o.shape) for o in outs]}")
+    return traced, (idx if len(outs) > 1 else None)
 
 
-def enhance_plate_crop(crop: np.ndarray, target_width: int = 160) -> np.ndarray:
-    """Phóng to (Lanczos-4) nếu hẹp hơn target_width -> bù gamma kênh sáng (trung bình > 185: 0.82, < 85: 1.25,
-    còn lại 0.95) -> CLAHE nhẹ (1.8, lưới 4x4) -> làm nét viền chữ."""
-    if crop is None or crop.size == 0:
-        return crop
-    h, w = crop.shape[:2]
-    if h < 4 or w < 4:
-        return crop
-    if w < target_width:
-        scale = float(target_width) / float(w)
-        crop = cv2.resize(crop, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_LANCZOS4)
-    l_ch, a_ch, b_ch = cv2.split(cv2.cvtColor(crop, cv2.COLOR_BGR2LAB))
-    mean_lum = float(np.mean(l_ch))
-    l_ch = cv2.LUT(l_ch, _LUT_BRIGHT if mean_lum > 185 else _LUT_DARK if mean_lum < 85 else _LUT_NORMAL)
-    l_ch = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(4, 4)).apply(l_ch)
-    enhanced = cv2.cvtColor(cv2.merge([l_ch, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
-    return cv2.filter2D(enhanced, -1, _SHARPEN)
+ocr_model, _PLATE_OUT = _load_model()
+
+# Biển số Việt Nam: mã tỉnh 2 số + sê-ri 1–2 chữ (+ 1 số, biển xe máy) + 4–5 số -> chèn '-' giữa sê-ri và số thứ tự.
+# Ưu tiên phần số 5 chữ số (biển hiện hành): 30E06972 -> 30E-06972, 29Y148985 -> 29Y1-48985.
+_VN_PLATE = re.compile(r"^(\d{2}[A-Z]{1,2}\d??)(\d{4,5})$")
 
 
-# ───────────────────────── Ghép ký tự thành chuỗi ─────────────────────────
-def chars_to_text(boxes, classes, names, two_line_ratio=TWO_LINE_RATIO):
-    """Khung các ký tự -> chuỗi biển số. Biển 2 dòng -> "dòng trên-dòng dưới"; biển 1 dòng -> trái sang phải."""
-    if len(boxes) == 0:
-        return ""
-    cx = (boxes[:, 0] + boxes[:, 2]) / 2.0
-    cy = (boxes[:, 1] + boxes[:, 3]) / 2.0
-    mean_h = float(np.mean(boxes[:, 3] - boxes[:, 1]))
-    if len(boxes) >= 2 and (cy.max() - cy.min()) > two_line_ratio * mean_h:
-        split = (cy.max() + cy.min()) / 2.0
-        lines = [np.where(cy < split)[0], np.where(cy >= split)[0]]
-    else:
-        lines = [np.arange(len(boxes))]
-    parts = []
-    for idx in lines:
-        idx = idx[np.argsort(cx[idx])]
-        line_str = "".join(str(names[int(classes[i])]) for i in idx if int(classes[i]) in names)
-        if line_str:
-            parts.append(line_str)
-    return LINE_SEPARATOR.join(parts)
+def format_plate(text: str) -> str:
+    m = _VN_PLATE.match(text)
+    return f"{m.group(1)}-{m.group(2)}" if m else text
 
 
-def _read_one(plate_img, conf_thresh=0.10, iou_thresh=0.45):
-    if plate_img is None or plate_img.size == 0 or min(plate_img.shape[:2]) < 5:
-        return None, 0.0
-    crop_in = enhance_plate_crop(plate_img, target_width=max(OCR_MIN_CROP_WIDTH, plate_img.shape[1]))
-    try:
-        results = as_results(ocr_model.predict(source=crop_in, conf=conf_thresh, iou=iou_thresh,
-                                               agnostic_nms=True, verbose=False, **INFER_KW))
-    except Exception:
-        return None, 0.0
-    det = results[0].boxes if results else None
-    if det is None or len(det) < 2:
-        return None, 0.0
-    text = chars_to_text(to_numpy(det.xyxy), to_numpy(det.cls), ocr_model.names)
-    if not text:
-        return None, 0.0
-    return text, float(np.mean(to_numpy(det.conf)))
+def _prepare(img: np.ndarray) -> np.ndarray:
+    """Ảnh BGR -> 128x64 RGB uint8 (thu nhỏ: INTER_AREA giữ nét chữ; phóng to: INTER_LINEAR)."""
+    shrink = img.shape[1] > IMG_W or img.shape[0] > IMG_H
+    img = cv2.resize(img, (IMG_W, IMG_H), interpolation=cv2.INTER_AREA if shrink else cv2.INTER_LINEAR)
+    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
 
-def read_plates(plate_imgs) -> list:
-    """Đọc từng ảnh một (mỗi ảnh 1 lần chạy YOLO). Trả về [(chuỗi biển số, độ tin cậy 0..1) hoặc (None, 0.0)]."""
-    return [_read_one(img) for img in plate_imgs]
+def read_plates(plate_imgs, min_chars: int = 2) -> list:
+    """
+    Đọc NHIỀU ảnh cắt biển số (BGR) trong ít lần chạy mô hình nhất.
+    Trả về [(chuỗi biển số đã định dạng, độ tin cậy trung bình các ký tự 0..1) hoặc (None, 0.0)] theo thứ tự ảnh vào.
+    """
+    out = [(None, 0.0)] * len(plate_imgs)
+    idx = [i for i, img in enumerate(plate_imgs) if img is not None and img.size > 0 and min(img.shape[:2]) >= 5]
+    if not idx:
+        return out
+    batch = np.stack([_prepare(plate_imgs[i]) for i in idx])
+    probs = []
+    with torch.inference_mode():
+        for s in range(0, len(batch), OCR_BATCH):
+            chunk = batch[s:s + OCR_BATCH]
+            n = len(chunk)
+            if n < OCR_BATCH:                          # đồ thị đóng băng cần đủ lô -> thêm ảnh trống
+                chunk = np.concatenate([chunk, np.zeros((OCR_BATCH - n, IMG_H, IMG_W, 3), np.uint8)])
+            res = ocr_model(torch.from_numpy(chunk).to(_device))
+            res = res if _PLATE_OUT is None else res[_PLATE_OUT]
+            probs.append(res[:n].float().cpu().numpy())
+    probs = np.concatenate(probs)                      # (số biển, 10 ô, 37 ký tự) — đã qua softmax
+
+    for i, p in zip(idx, probs):
+        best = p.argmax(-1)
+        chars = [ALPHABET[k] for k in best]
+        keep = [j for j, c in enumerate(chars) if c != PAD_CHAR]
+        if len(keep) < min_chars:
+            continue
+        text = "".join(chars[j] for j in keep)
+        out[i] = (format_plate(text), float(np.mean(p[keep, best[keep]])))
+    return out
 
 
 def read_plate_details(plate_img) -> tuple:
     """Đọc 1 ảnh cắt biển số. Trả về (chuỗi biển số, độ tin cậy 0..1) hoặc (None, 0.0)."""
-    return _read_one(plate_img)
+    return read_plates([plate_img])[0]

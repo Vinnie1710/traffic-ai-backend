@@ -22,8 +22,8 @@ MODEL_INFO = {
     "Traffic Light": ("Traffic Light Detector", TRAFFIC_LIGHT_WEIGHTS, "models.traffic_light"),
     "License Plate": ("License Plate Detector", LICENSE_PLATE_WEIGHTS, "models.license_plate"),
 }
-# OCR biển số (YOLO nhận diện từng ký tự): chạy trên ảnh cắt biển số (không có thống kê theo khung hình)
-OCR_INFO = ("Plate Character OCR", OCR_WEIGHTS, "models.ocr")
+# OCR biển số (fast-plate-ocr): chạy trên ảnh cắt biển số (không có thống kê theo khung hình)
+OCR_INFO = ("Plate OCR (fast-plate-ocr)", OCR_WEIGHTS, "models.ocr")
 
 PROCESS_SIZE = (1280, 720)     # xử lý ở 1280x720: nhanh hơn ~5 lần so với 4K, ngưỡng thuật toán ổn định
 # Giải mã video bằng 2 luồng. Mặc định FFmpeg dùng số luồng = số nhân CPU, mỗi luồng giữ bộ đệm khung riêng:
