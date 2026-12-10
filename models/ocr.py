@@ -1,4 +1,4 @@
-# models/ocr.py — đọc chữ trên ảnh cắt biển số (do mô hình dò biển biensoxe.pt cắt ra) bằng mô hình OCR biển số.
+# models/ocr.py — đọc chữ trên ảnh cắt biển số (do mô hình dò biển LICENSE_PLATE_WEIGHTS cắt ra) bằng mô hình OCR biển số.
 #
 # Mô hình: cct-s-v2-global của fast-plate-ocr (MIT, https://github.com/ankandrew/fast-plate-ocr), huấn luyện trên biển
 # số nhiều nước, có Việt Nam. Ảnh cắt SÁT biển số (1 hoặc 2 dòng) -> 128x64 RGB -> đọc CẢ CHUỖI một lần: 10 ô ký tự,
@@ -35,7 +35,8 @@ def _load_model():
     example = torch.zeros((OCR_BATCH, IMG_H, IMG_W, 3), dtype=torch.uint8, device=_device)
     with warnings.catch_warnings(), torch.inference_mode():
         warnings.simplefilter("ignore")              # cảnh báo "trace cố định kích thước": đúng ý muốn
-        traced = torch.jit.freeze(torch.jit.trace(net, example, check_trace=False).eval())
+        # Không cần .eval() sau trace: mô-đun trace chép cờ training từ net (đã .eval() ở trên) — freeze đòi eval
+        traced = torch.jit.freeze(torch.jit.trace(net, example, check_trace=False))
         out = traced(example)
     outs = list(out) if isinstance(out, (list, tuple)) else [out]
     shape = (OCR_BATCH, MAX_SLOTS, len(ALPHABET))
@@ -70,7 +71,7 @@ def read_plates(plate_imgs, min_chars: int = 2) -> list:
     Đọc NHIỀU ảnh cắt biển số (BGR) trong ít lần chạy mô hình nhất.
     Trả về [(chuỗi biển số đã định dạng, độ tin cậy trung bình các ký tự 0..1) hoặc (None, 0.0)] theo thứ tự ảnh vào.
     """
-    out = [(None, 0.0)] * len(plate_imgs)
+    out: list[tuple[str | None, float]] = [(None, 0.0)] * len(plate_imgs)
     idx = [i for i, img in enumerate(plate_imgs) if img is not None and img.size > 0 and min(img.shape[:2]) >= 5]
     if not idx:
         return out
