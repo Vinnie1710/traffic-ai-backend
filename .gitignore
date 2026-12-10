@@ -45,3 +45,6 @@ static/evidence/
 # File upload tạm (server.py đặt tempfile vào đây thay vì ổ C)
 tmp/
 
+
+# Bản cũ (nhận diện đèn bằng YOLO) để chạy / so sánh: repo git riêng, không thuộc bản này
+ban-cu/
