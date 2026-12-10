@@ -166,14 +166,29 @@ class TrafficViolationTracker:
         self.legitimate_right_count = 0
         self.legitimate_left_count = 0
 
-    def get_recognized_boxes(self, vehicle_boxes):
-        """Khung các xe đang được xét (đi từ làn chờ qua vạch) — dùng để đọc biển số."""
+    def plate_candidates(self, vehicle_boxes):
+        """Khung các xe có thể cần biển số cho hồ sơ vi phạm:
+        - đang ở làn chờ (APPROACHING): gần camera nhất nên biển rõ nhất; xe có thể vượt đèn khi qua vạch;
+        - đã qua vạch khi đèn lúc qua vạch cấm ít nhất một hướng, chưa kết luận (OBSERVING);
+        - đã kết luận vi phạm, còn thấy trên khung.
+        Xe qua vạch khi mọi hướng đều được đi và xe đã kết luận hợp lệ không bao giờ vi phạm -> không đọc.
+        Chỉ đọc biển sau khi xe qua vạch thì xe đã xa camera, biển nhỏ dễ đọc sai (1phut.mov: '29V1-48985' thành
+        'SC14401'); PlateReader còn thôi đọc xe đã chốt biển (PlateVoteTracker.settled)."""
         out = []
         for box in vehicle_boxes if vehicle_boxes is not None else []:
             v = self.vehicles.get(int(box.id[0])) if box.id is not None else None
-            if v is not None and v["status"] != VehicleStatus.IGNORED:
+            if v is None:
+                continue
+            st = v["status"]
+            if st in (VehicleStatus.APPROACHING, VehicleStatus.VIOLATION) or (
+                    st == VehicleStatus.OBSERVING and self._may_violate(v)):
                 out.append(box)
         return out
+
+    def _may_violate(self, v) -> bool:
+        """Đèn lúc qua vạch cấm đi thẳng (cũng là điều kiện lỗi dừng sai vạch) hoặc cấm một hướng có vùng ra."""
+        lights = v["cross"][2]
+        return not straight_allowed(lights) or not all(direction_allowed(lights, ZONE_DIRECTIONS[n]) for n in self.exits)
 
     # ── mỗi khung hình ──
     def update(self, frame_idx, vehicle_boxes, vehicle_names, traffic_light_boxes, light_names):

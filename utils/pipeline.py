@@ -147,25 +147,21 @@ class TrafficPipeline:
             frame = cv2.resize(raw_frame, PROCESS_SIZE, interpolation=cv2.INTER_AREA)
         frame = enhance_frame(frame, sharpen_amount=0.30, contrast_clip=1.4)
 
-        # 3 mô hình YOLO: phương tiện (+ theo dõi ID), biển số, đèn giao thông
-        res = {key: list(fn(frame)) for key, fn in self._detect.items()}
-        for key, r in res.items():
-            boxes = r[0].boxes if r else None
-            if boxes is not None and len(boxes) > 0:
-                self.stats[key]["detections"] += len(boxes)
-                self.stats[key]["conf_sum"] += float(boxes.conf.sum())
-        vehicle, light, plate = res["Vehicle"][0], res["Traffic Light"][0], res["License Plate"][0]
+        # Phương tiện (+ theo dõi ID) và đèn giao thông -> luật vượt đèn đỏ (làn chờ -> vùng ra)
+        vehicle, light = self._run("Vehicle", frame), self._run("Traffic Light", frame)
         if vehicle.boxes is not None and vehicle.boxes.id is not None:
             self.seen_track_ids.update(int(i) for i in vehicle.boxes.id.tolist())
-
-        # Vượt đèn đỏ (làn chờ -> vùng ra) + biển số
         self.tracker.update(
             frame_idx=frame_idx, vehicle_boxes=vehicle.boxes, vehicle_names=vehicle.names,
             traffic_light_boxes=light.boxes, light_names=light.names,
         )
-        rec_boxes = self.tracker.get_recognized_boxes(vehicle.boxes)
-        self.plates.update(rec_boxes, plate.boxes, frame, frame_idx, orig_frame=orig_frame,
-                           all_vehicle_boxes=vehicle.boxes)
+
+        # Biển số: xe ở làn chờ / có thể / đã vi phạm, CHƯA chốt biển, tới phiên đọc ở khung này.
+        # Không có xe nào -> bỏ qua cả mô hình dò biển trên khung.
+        to_read = self.plates.due(self.tracker.plate_candidates(vehicle.boxes), frame_idx)
+        if to_read:
+            plate = self._run("License Plate", frame)
+            self.plates.update(to_read, plate.boxes, frame, orig_frame=orig_frame, all_vehicle_boxes=vehicle.boxes)
         self.sidebar.refresh_violation_plates()   # vi phạm đã ghi: thay bằng biển số bình chọn mới nhất
         prev_count = len(self.sidebar.violations_history)
         self.sidebar.check_violations(self.tracker, frame, frame_idx, orig_frame=orig_frame)
@@ -177,9 +173,17 @@ class TrafficPipeline:
 
         # Vẽ: các vùng (màu theo đèn), khung xe + HUD -> khung đèn giao thông
         frame = self.tracker.draw_visuals(frame, frame_idx)
-        frame = draw_detections(frame, traffic_light_result=res["Traffic Light"])
-        canvas = self.sidebar.render(frame, frame_idx)
+        frame = draw_detections(frame, light)
+        canvas = self.sidebar.render(frame, frame_idx, scanned=len(self.seen_track_ids))
         return FrameResult(canvas=canvas, new_violations=new_items, evidence_frame=evidence_frame)
+
+    def _run(self, key: str, frame):
+        """Chạy 1 mô hình trên khung hình + cộng dồn thống kê (số phát hiện, độ tin cậy) -> Results."""
+        r = self._detect[key](frame)[0]
+        if r.boxes is not None and len(r.boxes) > 0:
+            self.stats[key]["detections"] += len(r.boxes)
+            self.stats[key]["conf_sum"] += float(r.boxes.conf.sum())
+        return r
 
     # ───────────────────────────── thống kê ─────────────────────────────
     def avg_conf_pct(self, key: str) -> float | None:

@@ -2,13 +2,13 @@
 # Thanh bên của video kết quả + danh sách hồ sơ vi phạm của lần phân tích:
 #   - check_violations: ghi xe mà tracker (utils/traffic_violation.py) vừa kết luận vi phạm, kèm biển số đã bình chọn
 #     (utils/plate_reader.py) và ảnh cận cảnh xe
-#   - render: vẽ thanh bên (thẻ vi phạm mới nhất, biển số vừa đọc, nhật ký vi phạm)
+#   - render: vẽ thanh bên (thẻ vi phạm mới nhất kèm ảnh + chữ biển số, nhật ký vi phạm)
 # Thiết kế đồng bộ với giao diện web (theo skill unslop của Damir Sokolovsky, @heydamir, CC BY 4.0):
 # nền tối trung tính, 3 cấp chữ, 1 màu đỏ tín hiệu cho vi phạm, chữ tiếng Việt có dấu (IBM Plex, vẽ bằng Pillow).
 import cv2
 import numpy as np
 
-from utils.draw_style import C_BG, C_CARD, C_LINE, C_OK, C_RAISED, C_SIGNAL, C_T1, C_T2, C_T3, dot, rounded_rect
+from utils.draw_style import C_BG, C_CARD, C_LINE, C_RAISED, C_SIGNAL, C_T1, C_T2, C_T3, dot, rounded_rect
 from utils.labels import vehicle_label
 from utils.text_render import TextLayer
 
@@ -56,16 +56,14 @@ def _paste_cover(canvas, img, x, y, w, h, anchor_y=0.3):
     canvas[y:y + h, x:x + w] = resized[oy:oy + h, ox:ox + w]
 
 
-def _paste_fit(canvas, img, x, y, w, h, center_y=False) -> bool:
-    """Dán ảnh VỪA TRONG ô (x, y, w, h), giữ tỷ lệ, viền mảnh ôm sát ảnh (ảnh biển số).
-    center_y: căn giữa theo chiều dọc (mặc định sát mép trên). False nếu không có ảnh."""
+def _paste_fit(canvas, img, x, y, w, h) -> bool:
+    """Dán ảnh VỪA TRONG ô (x, y, w, h), giữ tỷ lệ, sát mép trên, viền mảnh ôm sát ảnh (ảnh biển số).
+    False nếu không có ảnh."""
     if img is None or img.size == 0:
         return False
     ih, iw = img.shape[:2]
     s = min(w / iw, h / ih)
     nw, nh = max(1, round(iw * s)), max(1, round(ih * s))
-    if center_y:
-        y += (h - nh) // 2
     interp = cv2.INTER_AREA if nw < iw else cv2.INTER_LANCZOS4
     canvas[y:y + nh, x:x + nw] = cv2.resize(img, (nw, nh), interpolation=interp)
     cv2.rectangle(canvas, (x, y), (x + nw, y + nh), C_LINE, 1)
@@ -102,10 +100,10 @@ def make_vehicle_crop(frame, bbox, orig_frame=None, pad=0.12, min_height=240):
 class ViolationSidebar:
     """
     Thanh bên video kết quả:
-    - Đầu: tên sản phẩm + số xe đã đọc được biển / số vi phạm
-    - 2 thẻ vi phạm mới nhất + 2 ô "nhận diện biển số liên tục"
+    - Đầu: tên sản phẩm + số xe đã quét / số vi phạm
+    - 2 thẻ vi phạm mới nhất (ảnh cận cảnh xe, ảnh + chữ biển số, lỗi)
     - Nhật ký: mọi biển số vi phạm, tự cuộn khi dài
-    plates: PlateReader (utils/plate_reader.py) — biển số đã bình chọn của từng xe.
+    plates: PlateReader (utils/plate_reader.py) — biển số đã bình chọn của từng xe vi phạm.
     """
 
     def __init__(self, plates, sidebar_width=416, height=720, fps=30.0):
@@ -207,7 +205,8 @@ class ViolationSidebar:
 
     # ─────────────────────────── RENDER ───────────────────────────────
 
-    def render(self, frame, frame_idx):
+    def render(self, frame, frame_idx, scanned=0):
+        """Khung hình + thanh bên. scanned: số xe đã quét (mọi ID xe đã theo dõi, như vehicles_scanned trong DB)."""
         h, w = frame.shape[:2]
         sb_w = self.sidebar_width
         total_w = w + sb_w
@@ -224,9 +223,8 @@ class ViolationSidebar:
 
         self._text = TextLayer()
         num_violations = len(self.violations_history)
-        num_scanned = len(self.plates.plates_read)
 
-        self._render_header(canvas, sx, ex, num_violations, num_scanned)
+        self._render_header(canvas, sx, ex, num_violations, scanned)
         cards_bottom_y = self._render_cards(canvas, sx, ex, num_violations, h, frame_idx)
         self._render_log_panel(canvas, sx, ex, num_violations, cards_bottom_y, h, frame_idx)
 
@@ -260,26 +258,20 @@ class ViolationSidebar:
     # ─────────────────── THẺ HỒ SƠ ───────────────────
 
     CARD_SLOTS = 2   # số ô vi phạm cố định trên thanh bên
-    LIVE_SLOTS = 2   # số ô "nhận diện biển số liên tục" cố định
-    LIVE_CARD_H = 58
 
     def _render_cards(self, canvas, sx, ex, num_violations, h, frame_idx):
         """
-        Khu vực thẻ, chiều cao cố định -> nhật ký bên dưới không xê dịch:
-        1. Vi phạm: luôn đúng CARD_SLOTS (2) ô, chỉ xe VI PHẠM (ảnh biển số crop + ảnh cận cảnh + lỗi),
-           mới nhất ở trên; có vi phạm mới thì thẻ cũ nhất bị đẩy ra (vẫn còn trong nhật ký); ô trống -> thẻ chờ.
-           Biển số / ảnh biển tự cập nhật theo kết quả bình chọn mới nhất (refresh_violation_plates).
-        2. Nhận diện biển số liên tục: LIVE_SLOTS (2) ô, 2 xe vừa đọc được biển gần nhất (mọi xe trong làn giám sát),
-           cập nhật mỗi khung hình.
-        Trả về y cuối cùng của khu vực thẻ.
+        Khu vực thẻ vi phạm, chiều cao cố định -> nhật ký bên dưới không xê dịch: luôn đúng CARD_SLOTS (2) ô,
+        chỉ xe VI PHẠM (ảnh biển số crop + ảnh cận cảnh + lỗi), mới nhất ở trên; có vi phạm mới thì thẻ cũ nhất bị
+        đẩy ra (vẫn còn trong nhật ký); ô trống -> thẻ chờ. Biển số / ảnh biển tự cập nhật theo kết quả bình chọn mới
+        nhất (refresh_violation_plates). Trả về y cuối cùng của khu vực thẻ.
         """
         card_y_start = 68
         margin = 12
         card_gap = 8
         log_min_h = 170
         slots = self.CARD_SLOTS
-        live_block = 26 + self.LIVE_SLOTS * (self.LIVE_CARD_H + card_gap)
-        available_h = h - card_y_start - log_min_h - live_block - 12
+        available_h = h - card_y_start - log_min_h - 12
         card_h = max(84, min(100, (available_h - (slots - 1) * card_gap - 20) // slots))
 
         curr_y = card_y_start
@@ -295,42 +287,7 @@ class ViolationSidebar:
         if hidden > 0:
             self._text.add(sx + margin + 4, curr_y + 12, f"+{hidden} vi phạm khác trong nhật ký", C_T3, 12)
         curr_y += 20   # luôn chừa dòng này -> nhật ký không nhảy khi vi phạm thứ 3 xuất hiện
-
-        return self._render_live_plates(canvas, sx, ex, curr_y, margin, card_gap)
-
-    def _render_live_plates(self, canvas, sx, ex, y, margin, gap):
-        """Vùng 'Nhận diện biển số': LIVE_SLOTS ô, xe vừa đọc được biển gần nhất ở trên, cập nhật liên tục."""
-        T = self._text
-        cv2.line(canvas, (sx, y), (ex, y), C_LINE, 1)
-        dot(canvas, sx + margin + 7, y + 15, C_OK)
-        T.add(sx + margin + 16, y + 20, "Nhận diện biển số", C_T1, 13, "sans-medium")
-        T.add(ex - margin - 4, y + 20, "liên tục", C_T3, 12, align="right")
-        y += 30
-        items = self.plates.recent[:self.LIVE_SLOTS]
-        for i in range(self.LIVE_SLOTS):
-            x1, x2, y1, y2 = sx + margin, ex - margin, y, y + self.LIVE_CARD_H
-            rounded_rect(canvas, (x1, y1), (x2, y2), C_LINE, r=8, fill=C_CARD)
-            if i < len(items):
-                it = items[i]
-                pad = 9
-                area_w, area_h = 84, self.LIVE_CARD_H - 2 * pad
-                px, py = x1 + pad, y1 + pad
-                _paste_fit(canvas, it.get("plate_crop"), px, py, area_w, area_h, center_y=True)
-                col_x = px + area_w + 14
-                col_r = x2 - pad
-                T.add(col_x, y1 + 26, T.fit(it.get("plate_text") or "—", col_r - col_x, 17, "mono-medium"),
-                      C_T1, 17, "mono-medium")
-                t = it.get("frame_idx", 0) / self.fps
-                time_txt = f"{int(t // 60):02d}:{t % 60:04.1f}"
-                meta = f"{_vehicle_vi(it.get('cls_name'))} · ID {it.get('track_id', 0)}"
-                T.add(col_r, y1 + 46, time_txt, C_T3, 12, "mono", align="right")
-                T.add(col_x, y1 + 46, T.fit(meta, col_r - col_x - T.width(time_txt, 12, "mono") - 10, 12), C_T3, 12)
-            else:
-                msg = "Đang chờ biển số"
-                T.add((x1 + x2) // 2 + T.width(msg, 12) // 2, y1 + self.LIVE_CARD_H // 2 + 4, msg, C_T3, 12,
-                      align="right")
-            y += self.LIVE_CARD_H + gap
-        return y
+        return curr_y
 
     def _render_standby(self, canvas, sx, ex, y_start, card_h, sub="Chưa có xe vi phạm"):
         """Thẻ chờ cho ô chưa có vi phạm."""

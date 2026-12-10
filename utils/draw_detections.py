@@ -5,10 +5,9 @@ import cv2
 from utils.traffic_violation import LIGHT_CONF_THRESH
 
 
-def draw_detections(frame, traffic_light_result):
-    """Khung đèn giao thông màu theo trạng thái (đỏ / xanh / vàng), vẽ tại chỗ lên `frame` và trả về frame đó.
-    Chỉ vẽ đèn đủ độ tin cậy mà luật vượt đèn đỏ dùng (LIGHT_CONF_THRESH) -> khung đèn trên video khớp kết luận."""
-    res = traffic_light_result[0]
+def draw_detections(frame, res):
+    """Khung đèn giao thông (Results của mô hình đèn) màu theo trạng thái (đỏ / xanh / vàng), vẽ tại chỗ lên `frame`
+    và trả về frame đó. Chỉ vẽ đèn đủ độ tin cậy mà luật vượt đèn đỏ dùng (LIGHT_CONF_THRESH) -> khớp kết luận."""
     for box in res.boxes if res.boxes is not None else []:
         if float(box.conf[0]) < LIGHT_CONF_THRESH:
             continue

@@ -87,7 +87,7 @@ Mô hình đèn hay nhận nhầm 1–2 khung (lúc đèn LED chuyển màu) và
 ```python
 tracker = TrafficViolationTracker(fps, zones, frame_size=(1280, 720), observe_seconds=5.0)
 tracker.update(frame_idx, vehicle_boxes, vehicle_names, traffic_light_boxes, light_names)  # mỗi khung hình
-tracker.get_recognized_boxes(vehicle_boxes)            # xe đang xét -> đọc biển số
+tracker.plate_candidates(vehicle_boxes)                # xe ở làn chờ / có thể / đã vi phạm -> đọc biển (tới khi chốt)
 tracker.draw_visuals(frame, frame_idx)                 # vẽ các vùng, khung xe, bảng thống kê
 tracker.forget_stale(frame_idx)                        # mỗi giây: bỏ xe đã rời khung hình > 10 s, trả về các ID
 tracker.vehicles[track_id]                              # status, reason, bbox, class_name, direction
