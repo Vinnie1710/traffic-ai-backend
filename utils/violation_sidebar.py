@@ -99,6 +99,9 @@ class ViolationSidebar:
         self.fps = max(float(fps), 1.0)
         self.violations_history = []          # hồ sơ vi phạm, mới nhất ở đầu
         self.recorded_violation_ids = set()   # {track_id} đã ghi vi phạm
+        # Xe đã qua vạch, chưa kết luận: (khung, ảnh 720p sạch) lần CUỐI còn thấy xe. Các xe thấy ở cùng khung dùng
+        # chung 1 ảnh; bỏ khi xe đã kết luận / mất dấu hẳn -> chỉ giữ vài ảnh.
+        self._last_view = {}
 
     # ─────────────────────── HỒ SƠ VI PHẠM ───────────────────────
 
@@ -119,21 +122,39 @@ class ViolationSidebar:
 
     def check_violations(self, violation_tracker, frame, frame_idx, orig_frame=None):
         """Ghi các xe vượt đèn đỏ mà tracker (utils/traffic_violation.py) vừa kết luận.
-        Ngoài ảnh biển số, chụp thêm ảnh cận cảnh xe + người lái ngay lúc kết luận (subject_crop)."""
-        for track_id, v_info in violation_tracker.vehicles.items():
-            if v_info.get("status") == "VIOLATION" and track_id not in self.recorded_violation_ids:
-                self.record_violation(
-                    track_id, v_info.get("class_name", "xe"), v_info.get("reason", "Vuot den do"),
-                    v_info.get("bbox"), frame, frame_idx, orig_frame=orig_frame,
-                    subject_crop=make_vehicle_crop(frame, v_info.get("bbox"), orig_frame=orig_frame),
-                )
+        Ngoài ảnh biển số, chụp thêm ảnh cận cảnh xe + người lái ngay lúc kết luận (subject_crop).
+        Vi phạm kết luận SAU khi xe đã khuất (mất dấu sát vùng rẽ, xem TrafficViolationTracker._mark_lost): khung hiện
+        tại không còn xe -> ảnh bằng chứng, cận cảnh và mốc thời gian lấy từ khung cuối còn thấy xe (_last_view).
+        `frame` phải là khung SẠCH (chưa vẽ vùng / khung xe)."""
+        snapshot = None
+        vehicles = violation_tracker.vehicles
+        for track_id, v_info in vehicles.items():
+            status, seen_now = v_info.get("status"), v_info.get("last_frame") == frame_idx
+            if status == "OBSERVING" and seen_now:
+                if snapshot is None:
+                    snapshot = (frame_idx, frame.copy())       # sau bước này khung còn bị vẽ đè vùng / HUD
+                self._last_view[track_id] = snapshot
+            elif status == "VIOLATION" and track_id not in self.recorded_violation_ids:
+                cls_name, reason, bbox = v_info.get("class_name", "xe"), v_info.get("reason", "Vuot den do"), v_info.get("bbox")
+                view = None if seen_now else self._last_view.get(track_id)
+                if view is None:
+                    self.record_violation(track_id, cls_name, reason, bbox, frame, frame_idx, orig_frame=orig_frame,
+                                          subject_crop=make_vehicle_crop(frame, bbox, orig_frame=orig_frame))
+                else:
+                    seen_idx, seen_frame = view
+                    self.record_violation(track_id, cls_name, reason, bbox, seen_frame, seen_idx,
+                                          subject_crop=make_vehicle_crop(seen_frame, bbox), evidence_frame=seen_frame)
+        for track_id in [t for t, _ in self._last_view.items()
+                         if (v := vehicles.get(t)) is None or v.get("status") != "OBSERVING" or v.get("lost")]:
+            del self._last_view[track_id]
 
     def record_violation(self, track_id, cls_name, reason, v_bbox, frame, frame_idx, orig_frame=None,
-                         subject_crop=None):
+                         subject_crop=None, evidence_frame=None):
         """
         Ghi 1 vi phạm (lấy biển số tốt nhất đã bình chọn, nếu chưa có thì dò lại trên xe) vào sidebar.
         Chống trùng theo track_id: mỗi xe chỉ ghi 1 vi phạm.
         subject_crop: ảnh cận cảnh xe + người lái -> hiện trên thẻ sidebar + lưu làm bằng chứng.
+        evidence_frame: ảnh bằng chứng riêng của vi phạm này (khung cuối còn thấy xe), None = dùng khung hiện tại.
         Trả về True nếu là vi phạm mới.
         """
         if track_id in self.recorded_violation_ids:
@@ -164,6 +185,7 @@ class ViolationSidebar:
             "reason": reason,
             "highlight_bbox": v_bbox,
             "subject_crop": subject_crop,
+            "evidence_frame": evidence_frame,
         })
         return True
 

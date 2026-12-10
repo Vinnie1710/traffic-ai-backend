@@ -12,11 +12,15 @@
 #        │       - vào vùng rẽ trái / rẽ phải (kể cả sau khi đã đi qua vùng đi thẳng) -> rẽ
 #        │       - đi hết qua vùng đi thẳng (ra khỏi vùng, không vào vùng rẽ) -> đi thẳng
 #        │       - mất dấu trong vùng đi thẳng khi đã ra khỏi làn chờ >= 1,5 THÂN XE -> đi thẳng
+#        │       - đã ra NGANG khỏi vùng đi thẳng rồi mất dấu sát đúng MỘT vùng rẽ (cột cầu che, xe rẽ khuất) -> rẽ
 #        │       - mất dấu sát làn chờ (đám đông chen nhau) -> chưa biết hướng: chỉ phạt khi đèn cấm MỌI hướng
 #        ▼
 #   VIOLATION / LEGITIMATE (rẽ hợp lệ) / LEGAL_PASS (đi thẳng hợp lệ) — so hướng đi với đèn lúc qua vạch
 #
 #   IGNORED      xe chưa từng vào làn chờ (hướng khác, vỉa hè, làn ngược chiều) -> không xét
+#
+# Không nối lại ID khi ByteTrack đổi ID xe bị che: thử trên 1phut.mov / 30giay.mov không đổi kết luận nào mà còn
+# nối nhầm sang xe khác (hồ sơ vi phạm mang biển số / ảnh của người khác). Xe mất dấu xử lý ở _mark_lost.
 #
 # Dùng đèn LÚC QUA VẠCH chứ không phải đèn hiện tại: xe vào giao lộ khi đèn xanh / vàng rồi đèn mới chuyển đỏ
 # là hợp lệ. Xe qua vạch khi đèn đỏ rồi đứng yên trong giao lộ quá observe_seconds: vi phạm dừng sai vạch.
@@ -42,6 +46,10 @@ LEAVE_CONFIRM_SEC = 0.5      # ra khỏi vùng đi thẳng liên tục 0.5 s (kh
 # xe -> tự co giãn theo khoảng cách tới camera). Trên 4 video mẫu: xe đi thẳng thật mất dấu sau >= 1,63 thân xe,
 # xe đang rẽ bị mất dấu giữa giao lộ chỉ 1,16–1,29 thân xe.
 STRAIGHT_MIN_LENGTHS = 1.5
+# Xe đã ra ngang khỏi vùng đi thẳng (>= CROSS_CONFIRM_FRAMES khung liên tiếp) rồi mất dấu khi cách đúng MỘT vùng rẽ
+# <= 1 thân xe -> rẽ hướng đó. 1phut.mov: xe máy rẽ trái khi mũi tên trái đỏ, ra khỏi vùng Đi thẳng ở cuối dải phân
+# cách, khuất sau cột cầu khi còn cách vùng Rẽ trái 3 px -> trước đây "mất dấu, chưa rõ hướng", không bị phạt.
+TURN_ADJACENT_LENGTHS = 1.0
 LOST_SEC = 1.0               # không thấy xe 1 s -> mất dấu
 FORGET_SEC = 10.0            # không thấy xe 10 s (đã kết luận / mất dấu từ lâu) -> bỏ khỏi bộ nhớ
 
@@ -256,8 +264,10 @@ class TrafficViolationTracker:
         Xe đã qua vạch rồi mất dấu trước khi có hướng rõ ràng (bị che, đi xa khỏi khung, tracker mất xe):
         - đang ở vùng đi thẳng và đã đi qua vạch >= STRAIGHT_MIN_LENGTHS thân xe -> đi thẳng. Xe chuẩn bị rẽ hay
           bị mất dấu sát vạch giữa đám đông chưa đi xa tới vậy nên không bị tính nhầm;
+        - đã ra ngang khỏi vùng đi thẳng và mất dấu sát đúng một vùng rẽ -> rẽ hướng đó (_adjacent_turn);
         - còn lại: không biết hướng -> chỉ kết luận khi đèn lúc qua vạch CẤM MỌI HƯỚNG có vùng ra (VD đèn đỏ không
-          có mũi tên xanh). Không đoán theo vùng gần nhất: dễ phạt oan xe rẽ mất dấu gần vùng khác.
+          có mũi tên xanh). Xe còn trong vùng đi thẳng thì không đoán theo vùng gần nhất: dễ phạt oan xe rẽ mất dấu
+          gần vùng khác.
         """
         for v in self.vehicles.values():
             if v["status"] != VehicleStatus.OBSERVING or v["lost"] or frame_idx - v["last_frame"] < self.lost_frames:
@@ -266,10 +276,25 @@ class TrafficViolationTracker:
             lights = v["cross"][2]
             if v["in_straight"] and self._went_straight_far(v):
                 self._resolve(v, "STRAIGHT", lights)
+            elif (turn := self._adjacent_turn(v)) is not None:
+                self._resolve(v, ZONE_DIRECTIONS[turn], lights)
             elif not any(direction_allowed(lights, ZONE_DIRECTIONS[name]) for name in self.exits):
                 self._mark_violation(v, "Vi pham: Vuot den do (mat dau truoc khi vao vung ra)")
             else:
                 v["reason"] = "Mất dấu trước khi vào vùng ra"
+
+    def _adjacent_turn(self, v):
+        """Xe đã vào vùng đi thẳng, rồi ra NGANG khỏi đó (>= CROSS_CONFIRM_FRAMES khung liên tiếp, chưa vào vùng rẽ nào)
+        và lần cuối thấy cách đúng MỘT vùng rẽ <= TURN_ADJACENT_LENGTHS thân xe -> 'left' / 'right'. None nếu không rõ
+        (còn trong vùng đi thẳng, mới ra 1–2 khung do rung khung, hoặc gần cả hai vùng rẽ)."""
+        if not v["in_straight"] or v["zone"] is not None or v["out_streak"] < CROSS_CONFIRM_FRAMES:
+            return None
+        x1, y1, x2, y2 = v["bbox"]
+        pos = ((x1 + x2) / 2.0, float(y2))
+        reach = TURN_ADJACENT_LENGTHS * (y2 - y1)
+        near = [n for n in ("left", "right")
+                if n in self.exits and -cv2.pointPolygonTest(self.exits[n], pos, True) <= reach]
+        return near[0] if len(near) == 1 else None
 
     @staticmethod
     def _went_straight_far(v) -> bool:

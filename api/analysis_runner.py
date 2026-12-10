@@ -159,6 +159,9 @@ def _save_violation(db: Session, task: AnalysisTask, pipeline, item: dict, evide
     """Ghi ảnh bằng chứng / biển số / cận cảnh và thêm 1 dòng violations (chưa commit)."""
     tid = item["track_id"]
     evidence_fname = f"evid_{task.id}_{tid}.jpg"
+    own_frame = item.pop("evidence_frame", None)    # vi phạm kết luận sau khi xe đã khuất: khung cuối còn thấy xe
+    if own_frame is not None:                       # (pop: lưu xong thì không giữ ảnh trong bộ nhớ tới hết video)
+        evidence_frame = own_frame
     evidence = evidence_frame
     if item.get("highlight_bbox") is not None and evidence_frame is not None:
         # Khoanh đỏ xe vi phạm trên ảnh bằng chứng
