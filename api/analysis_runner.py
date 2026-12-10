@@ -76,7 +76,9 @@ def _run_pipeline(task_id: str):
 
 def _execute(db: Session, task: AnalysisTask, video: Video):
     """Chạy pipeline dùng chung (utils/pipeline.py) trên video; lưu vi phạm + ảnh bằng chứng vào DB."""
-    from utils.pipeline import TrafficPipeline, VideoFrames, check_frames_read, open_video, read_fps
+    from utils.pipeline import (
+        FramePrefetcher, TrafficPipeline, VideoFrames, check_frames_read, open_video, read_fps,
+    )
 
     location = video.location
     if location is None or not location.zones:
@@ -108,9 +110,10 @@ def _execute(db: Session, task: AnalysisTask, video: Video):
         if not out.isOpened():
             raise RuntimeError("Không thể khởi tạo VideoWriter để ghi video kết quả")
 
-        frames = VideoFrames(cap, pipeline.stride)
-        for frame_idx, (video_frame, raw) in enumerate(frames, 1):
-            result = pipeline.process(raw, frame_idx)
+        # Giải mã + chuẩn hoá khung ở luồng nền, song song với mô hình AI ở luồng này
+        frames = FramePrefetcher(VideoFrames(cap, pipeline.stride), pipeline.prepare)
+        for frame_idx, (video_frame, raw, frame) in enumerate(frames, 1):
+            result = pipeline.process(raw, frame_idx, frame)
 
             # Mỗi vi phạm mới -> lưu ảnh bằng chứng + 1 dòng violations
             for item in result.new_violations:
@@ -129,6 +132,8 @@ def _execute(db: Session, task: AnalysisTask, video: Video):
                 task.progress = round(video_frame / total_frames * 100, 1) if total_frames > 0 else 0.0
                 db.commit()
     finally:
+        if frames is not None:
+            frames.close()                   # dừng luồng đọc trước khi giải phóng VideoCapture
         cap.release()
         if out is not None:
             out.release()

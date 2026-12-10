@@ -202,15 +202,20 @@ class PlateReader:
         return last is None or math.hypot((x1 + x2) / 2 - last[0], y2 - last[1]) >= max(
             STILL_READ_PX, STILL_READ_FRAC * (y2 - y1))
 
-    def update(self, vehicle_boxes, plate_boxes, frame, orig_frame=None, all_vehicle_boxes=None):
+    def set_vehicles(self, all_vehicle_boxes):
+        """Khung MỌI xe ở khung hiện tại (kể cả xe không đọc biển), gọi ở MỌI khung: biển số chỉ giao cho xe khớp nhất
+        (plate_owned_by) — dùng cả cho read_now() ở khung không có xe nào tới phiên đọc."""
+        self._all_boxes = [tuple(map(int, b.xyxy[0].tolist())) for b in all_vehicle_boxes] \
+            if all_vehicle_boxes is not None else []
+
+    def update(self, vehicle_boxes, plate_boxes, frame, orig_frame=None):
         """
         Đọc biển số các xe `vehicle_boxes` (đã lọc bằng due()) rồi bình chọn. Ảnh biển của mọi xe được gom lại rồi
-        OCR một lượt (read_plates).
-        all_vehicle_boxes: MỌI xe trên khung hình (kể cả xe không xét) -> biển chỉ giao cho xe khớp nhất (plate_owned_by).
+        OCR một lượt (read_plates). Gọi set_vehicles() trước.
+        Lượt 2 (dò lại vùng đuôi xe) chạy RIÊNG từng xe, không gộp lô: gộp lô thì YOLO đệm mọi ảnh thành ô vuông 640×640
+        thay vì khung vừa ảnh -> biển ở xa đọc khác hẳn (1phut.mov, 20 s đầu: 68/90 xe ra đúng biển so với 86/90) mà
+        cũng không nhanh hơn (ảnh đệm lớn hơn -> mô hình tốn công hơn).
         """
-        if not vehicle_boxes:
-            return
-        self._all_boxes = [tuple(map(int, b.xyxy[0].tolist())) for b in all_vehicle_boxes]
         h = frame.shape[0]
         src, sx, sy = self._source(frame, orig_frame)
         jobs = []                            # (track_id, ảnh biển, độ tin cậy dò biển) cần OCR ở khung này
@@ -220,14 +225,15 @@ class PlateReader:
                 # Xe chạm mép dưới khung hình: phần đuôi (biển số) đang bị cắt, thứ "giống biển số" còn
                 # thấy được thường là gương / mũ / lưng người lái -> không đọc, chờ xe vào hẳn khung hình
                 continue
-            self._last_read[int(v_box.id[0])] = ((vbox[0] + vbox[2]) / 2, vbox[3])
+            track_id = int(v_box.id[0])
+            self._last_read[track_id] = ((vbox[0] + vbox[2]) / 2, vbox[3])
             # Lượt 1: biển tìm trên cả khung. Lượt 2: dò lại riêng vùng đuôi xe (ảnh gốc nét hơn). Lấy ảnh tin cậy hơn.
             crop, conf = self._plate_in_frame(vbox, plate_boxes, src, sx, sy)
             crop_rear, conf_rear = self._search_rear(src, vbox, sx, sy, top=0.30, conf=0.14)
             if crop_rear is not None and (crop is None or conf_rear > conf):
                 crop, conf = crop_rear, conf_rear
             if crop is not None and crop.size > 0:
-                jobs.append((int(v_box.id[0]), crop, conf))
+                jobs.append((track_id, crop, conf))
 
         for (track_id, crop, det_conf), (plate_text, ocr_conf) in zip(jobs, read_plates([j[1] for j in jobs])):
             if plate_text:

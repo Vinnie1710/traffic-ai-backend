@@ -6,7 +6,10 @@
 #
 # Mỗi khung hình: chuẩn hoá 1280x720 + tăng nét -> 3 mô hình YOLO (phương tiện, biển số, đèn giao thông)
 # -> xe rời làn chờ (= qua vạch) vào vùng ra nào (vượt đèn đỏ) -> biển số -> vẽ khung + HUD -> ghép sidebar.
+# Giải mã + chuẩn hoá khung chạy ở luồng nền (FramePrefetcher), song song với mô hình AI ở luồng chính.
 # Các vùng (làn chờ, rẽ trái / đi thẳng / rẽ phải) vẽ cho từng video ở trang Phân tích video.
+import queue
+import threading
 from dataclasses import dataclass, field
 
 import cv2
@@ -14,6 +17,9 @@ import cv2
 from models.weights import (
     LICENSE_PLATE_WEIGHTS, OCR_WEIGHTS, TRAFFIC_LIGHT_WEIGHTS, VEHICLE_WEIGHTS,
 )
+from utils.draw_detections import draw_detections
+from utils.frame_enhance import enhance_frame
+from utils.traffic_violation import parse_traffic_lights
 
 # Mô hình phát hiện chạy trên mỗi khung hình: key -> (tên hiển thị, đường dẫn file weights, module)
 # Đường dẫn lấy từ models/weights.py — đúng file mà các module models/*.py thực sự nạp.
@@ -34,6 +40,13 @@ SIDEBAR_WIDTH = 416            # 1280 + 416 = 1696 chia hết cho 16 -> nén vid
 # Video nhiều khung/giây (VD 50 / 60 fps) chỉ xử lý 1 trong mỗi `stride` khung -> còn ~25 khung/giây như camera giao
 # thông thường. Các ngưỡng của luật vượt đèn tính theo GIÂY nên không đổi; video kết quả cũng ~25 khung/giây.
 TARGET_PROCESS_FPS = 25
+# Mô hình đèn giao thông được BỎ QUA ở khung kế tiếp khi kết quả vừa chạy trùng khớp trạng thái đèn ổn định (không
+# có dấu hiệu đổi màu): khung bỏ qua dùng trạng thái ổn định gần nhất, video vẽ khung đèn của lần chạy trước. Đang đổi
+# màu / đèn tắt / bị che -> chạy mọi khung. Không bỏ cố định 1 trong 2 khung: lúc đổi màu mũi tên đỏ có khi chỉ hiện
+# mờ 3 khung liền rồi tắt (1phut.mov 8,5 s) -> lấy mẫu cách khung chỉ thấy 1 lần, xác nhận đỏ chậm 0,9 s. Phát lại
+# 1phut.mov / 30giay.mov: chạy ~2/3 số khung, mốc đổi đèn lệch tối đa 1 khung, kết luận vi phạm không đổi.
+# Số khung giải mã sẵn chờ luồng chính (mỗi khung ~28 MB với video 4K: khung gốc + khung 720p) -> giữ ít cho đỡ RAM.
+PREFETCH_DEPTH = 3
 
 
 @dataclass
@@ -75,6 +88,60 @@ class VideoFrames:
             if not ok:
                 return
             yield self.read, raw
+
+
+class FramePrefetcher:
+    """
+    Đọc + giải mã + chuẩn bị khung hình (TrafficPipeline.prepare: thu nhỏ 720p + tăng nét) ở LUỒNG NỀN, trong lúc luồng
+    chính chạy mô hình AI: hai việc này (~45 ms/khung với video 4K HEVC) không còn làm luồng chính phải chờ.
+    OpenCV nhả GIL khi giải mã / xử lý ảnh nên hai luồng chạy song song thật.
+    Duyệt: (số thứ tự khung trong video, khung gốc, khung đã chuẩn bị). Dùng xong (kể cả khi lỗi / huỷ) phải close().
+    `read`: số khung đã đọc của video (như VideoFrames.read).
+    """
+    _END = object()
+
+    def __init__(self, frames: VideoFrames, prepare, depth: int = PREFETCH_DEPTH):
+        self._frames, self._prepare = frames, prepare
+        self._queue: queue.Queue = queue.Queue(maxsize=depth)
+        self._stop = threading.Event()
+        self._error: Exception | None = None
+        self._thread = threading.Thread(target=self._work, name="frame-prefetch", daemon=True)
+        self._thread.start()
+
+    @property
+    def read(self) -> int:
+        return self._frames.read
+
+    def _put(self, item) -> bool:
+        """Đưa vào hàng đợi (chờ khi đầy); False nếu đã close() — luồng chính không đọc nữa."""
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                pass
+        return False
+
+    def _work(self):
+        try:
+            for video_frame, raw in self._frames:
+                if not self._put((video_frame, raw, self._prepare(raw))):
+                    return
+        except Exception as exc:             # lỗi giải mã / chuẩn bị khung: báo lại ở luồng chính
+            self._error = exc
+        finally:
+            self._put(self._END)
+
+    def __iter__(self):
+        while (item := self._queue.get()) is not self._END:
+            yield item
+        if self._error is not None:
+            raise self._error
+
+    def close(self):
+        """Dừng luồng đọc (gọi trước khi release VideoCapture)."""
+        self._stop.set()
+        self._thread.join()
 
 
 def check_frames_read(read: int, total: int) -> None:
@@ -126,6 +193,8 @@ class TrafficPipeline:
         self.stats = {k: {"detections": 0, "conf_sum": 0.0} for k in MODEL_INFO}
         self.seen_track_ids: set[int] = set()                    # mọi ID xe ByteTrack đã gán -> "phương tiện đã quét"
         self._forget_every = max(1, int(round(fps)))             # mỗi giây dọn xe đã rời khung hình lâu
+        self._light = None                                       # kết quả mô hình đèn lần chạy gần nhất (để vẽ)
+        self._light_steady = False                               # True -> khung kế tiếp bỏ qua mô hình đèn
         reset_vehicle_tracker()
 
     @property
@@ -137,31 +206,44 @@ class TrafficPipeline:
         return (frame_idx - 1) * self.stride + 1
 
     # ───────────────────────────── 1 khung hình ─────────────────────────────
-    def process(self, raw_frame, frame_idx: int) -> FrameResult:
-        from utils.draw_detections import draw_detections
-        from utils.frame_enhance import enhance_frame
-
-        orig_frame = raw_frame                                   # khung gốc (có thể 4K): cắt biển số cho nét
+    def prepare(self, raw_frame):
+        """Khung gốc -> 1280x720 + tăng nét. Không đụng trạng thái pipeline nên chạy được ở luồng nền (FramePrefetcher)."""
         frame = raw_frame
         if (raw_frame.shape[1], raw_frame.shape[0]) != PROCESS_SIZE:
             frame = cv2.resize(raw_frame, PROCESS_SIZE, interpolation=cv2.INTER_AREA)
-        frame = enhance_frame(frame, sharpen_amount=0.30, contrast_clip=1.4)
+        return enhance_frame(frame, sharpen_amount=0.30, contrast_clip=1.4)
 
-        # Phương tiện (+ theo dõi ID) và đèn giao thông -> luật vượt đèn đỏ (làn chờ -> vùng ra)
-        vehicle, light = self._run("Vehicle", frame), self._run("Traffic Light", frame)
+    def process(self, raw_frame, frame_idx: int, frame=None) -> FrameResult:
+        """raw_frame: khung gốc (có thể 4K) -> cắt biển số cho nét. frame: khung đã prepare() (FramePrefetcher chuẩn bị
+        sẵn ở luồng nền); None -> chuẩn bị tại đây."""
+        orig_frame = raw_frame
+        if frame is None:
+            frame = self.prepare(raw_frame)
+
+        # Phương tiện (+ theo dõi ID) mọi khung; đèn giao thông trừ khung được bỏ qua (xem _light_steady) -> luật vượt đèn
+        vehicle = self._run("Vehicle", frame)
+        if self._light is None or not self._light_steady:
+            light = self._light = self._run("Traffic Light", frame)
+            light_boxes = light.boxes
+        else:
+            light, light_boxes = self._light, None               # None: khung này không chạy mô hình đèn
         if vehicle.boxes is not None and vehicle.boxes.id is not None:
             self.seen_track_ids.update(int(i) for i in vehicle.boxes.id.tolist())
         self.tracker.update(
             frame_idx=frame_idx, vehicle_boxes=vehicle.boxes, vehicle_names=vehicle.names,
-            traffic_light_boxes=light.boxes, light_names=light.names,
+            traffic_light_boxes=light_boxes, light_names=light.names,
         )
+        # Kết quả vừa chạy trùng khớp trạng thái đèn ổn định -> bỏ qua mô hình đèn ở khung sau (tối đa 1 khung liền)
+        self._light_steady = light_boxes is not None and \
+            parse_traffic_lights(light_boxes, light.names) == self.tracker.lights
 
         # Biển số: xe ở làn chờ / có thể / đã vi phạm, CHƯA chốt biển, tới phiên đọc ở khung này.
         # Không có xe nào -> bỏ qua cả mô hình dò biển trên khung.
+        self.plates.set_vehicles(vehicle.boxes)
         to_read = self.plates.due(self.tracker.plate_candidates(vehicle.boxes), frame_idx)
         if to_read:
             plate = self._run("License Plate", frame)
-            self.plates.update(to_read, plate.boxes, frame, orig_frame=orig_frame, all_vehicle_boxes=vehicle.boxes)
+            self.plates.update(to_read, plate.boxes, frame, orig_frame=orig_frame)
         self.sidebar.refresh_violation_plates()   # vi phạm đã ghi: thay bằng biển số bình chọn mới nhất
         prev_count = len(self.sidebar.violations_history)
         self.sidebar.check_violations(self.tracker, frame, frame_idx, orig_frame=orig_frame)

@@ -23,7 +23,9 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(errors="replace")
 
 from utils.labels import VIOLATION_TYPES, classify_reason
-from utils.pipeline import TrafficPipeline, VideoFrames, check_frames_read, open_video, read_fps
+from utils.pipeline import (
+    FramePrefetcher, TrafficPipeline, VideoFrames, check_frames_read, open_video, read_fps,
+)
 
 
 def violation_label(v: dict) -> str:
@@ -103,11 +105,11 @@ def run(video_path: str, zones: dict, output_path: str | None = None) -> None:
     pipeline = TrafficPipeline(fps, zones)            # video 50 / 60 fps: xử lý ~25 khung/giây
     out = cv2.VideoWriter(output_path, cv2.VideoWriter.fourcc(*"mp4v"), pipeline.fps, pipeline.output_size)
 
-    frames = VideoFrames(cap, pipeline.stride)
+    frames = FramePrefetcher(VideoFrames(cap, pipeline.stride), pipeline.prepare)   # giải mã ở luồng nền
     start_time = time.time()
     try:
-        for frame_idx, (video_frame, raw) in enumerate(frames, 1):
-            result = pipeline.process(raw, frame_idx)
+        for frame_idx, (video_frame, raw, frame) in enumerate(frames, 1):
+            result = pipeline.process(raw, frame_idx, frame)
             out.write(result.canvas)
             if frame_idx % 30 == 0:
                 print(
@@ -116,6 +118,7 @@ def run(video_path: str, zones: dict, output_path: str | None = None) -> None:
                     flush=True,
                 )
     finally:
+        frames.close()                     # dừng luồng đọc trước khi giải phóng VideoCapture
         cap.release()
         out.release()
     check_frames_read(frames.read, total_frames)
