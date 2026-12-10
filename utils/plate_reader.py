@@ -91,7 +91,7 @@ class PlateVoteTracker:
         # (đọc được 1 phần, VD "66-905") không được thắng chỉ vì lặp lại vài lần khi đã có chuỗi đầy đủ
         candidates = []
         for min_len in (7, 4, 3):
-            candidates = [k for k in votes.keys() if len(k.replace("-", "")) >= min_len]
+            candidates = [k for k in votes if len(k.replace("-", "")) >= min_len]
             if candidates:
                 break
         if not candidates:

@@ -47,6 +47,12 @@ def open_video(path: str) -> cv2.VideoCapture:
     return cv2.VideoCapture(path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, VIDEO_DECODE_THREADS])
 
 
+def read_fps(cap: cv2.VideoCapture) -> float:
+    """Số khung/giây khai báo trong file video; giá trị hỏng (0, NaN, > 120) -> 30."""
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    return fps if 0 < fps <= 120 else 30.0
+
+
 def frame_stride(fps: float) -> int:
     """Xử lý 1 trong mỗi bao nhiêu khung: 50 fps -> 2, 60 fps -> 2, 30 fps -> 1 (mọi khung)."""
     return max(1, round(fps / TARGET_PROCESS_FPS))
@@ -100,7 +106,7 @@ class TrafficPipeline:
         # Nạp mô hình khi tạo pipeline (không làm chậm lúc khởi động server)
         from models.traffic_light import detect_traffic_light
         from models.license_plate import detect_license_plate
-        from models.vehicle import detect_vehicle
+        from models.vehicle import track_vehicles
         from utils.plate_reader import PlateReader
         from utils.traffic_violation import TrafficViolationTracker
         from utils.violation_sidebar import ViolationSidebar
@@ -108,7 +114,7 @@ class TrafficPipeline:
         self._detect = {
             "Traffic Light": detect_traffic_light,
             "License Plate": detect_license_plate,
-            "Vehicle": lambda f: detect_vehicle(f, track=True),
+            "Vehicle": track_vehicles,
         }
         self.stride = frame_stride(video_fps)
         self.fps = fps = video_fps / self.stride

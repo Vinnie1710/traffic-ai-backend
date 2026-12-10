@@ -2,7 +2,6 @@
 # Trạng thái hệ thống thật (thay cho số liệu giả trên giao diện):
 #   - GET /api/v1/system/status         : thiết bị AI (GPU/CPU), mô hình, đang rảnh/đang phân tích, tốc độ xử lý gần nhất
 #   - GET /api/v1/system/notifications  : thông báo sinh từ vi phạm mới + lần phân tích hoàn tất / thất bại
-import datetime
 import os
 import threading
 
@@ -61,15 +60,12 @@ def system_status(db: Session = Depends(get_db)):
     models = _model_files()
     device = _ai_device()
     return {
-        "online": True,
-        "server_time": datetime.datetime.now().isoformat(timespec="seconds"),
         "database": "SQL Server",
         "device": device,
         "models": {"total": len(models), "available": sum(m["available"] for m in models), "items": models},
         "ai_state": "busy" if active else ("ready" if all(m["available"] for m in models) else "degraded"),
         "active_tasks": active,
         "last_processing_fps": last_fps,
-        "last_task_finished_at": last.finished_at.isoformat(timespec="seconds") if last and last.finished_at else None,
         "pending_review": pending_review,
     }
 

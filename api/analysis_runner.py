@@ -76,7 +76,7 @@ def _run_pipeline(task_id: str):
 
 def _execute(db: Session, task: AnalysisTask, video: Video):
     """Chạy pipeline dùng chung (utils/pipeline.py) trên video; lưu vi phạm + ảnh bằng chứng vào DB."""
-    from utils.pipeline import TrafficPipeline, VideoFrames, check_frames_read, open_video
+    from utils.pipeline import TrafficPipeline, VideoFrames, check_frames_read, open_video, read_fps
 
     location = video.location
     if location is None or not location.zones:
@@ -95,8 +95,7 @@ def _execute(db: Session, task: AnalysisTask, video: Video):
         if not cap.isOpened():
             raise RuntimeError(f"Không thể mở file video {video.original_name}")
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        raw_fps = cap.get(cv2.CAP_PROP_FPS)
-        fps = raw_fps if 0 < raw_fps <= 120 else 30.0
+        fps = read_fps(cap)
         task.total_frames = total_frames
         task.fps = round(fps, 2)
         db.commit()

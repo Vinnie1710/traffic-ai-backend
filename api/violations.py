@@ -1,6 +1,6 @@
 # api/violations.py
 import datetime
-from typing import Optional, Dict, Any, List
+from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
@@ -20,6 +20,7 @@ from schemas.violation import (
 )
 
 router = APIRouter(prefix="/api/v1/violations", tags=["Violations"])
+
 
 def _filtered_query(db, search, violation_type, location, status, task_id, date_from=None, date_to=None):
     """Truy vấn hồ sơ vi phạm theo bộ lọc (dùng chung cho danh sách và xuất báo cáo). Bỏ trống = không lọc."""
@@ -54,7 +55,7 @@ def _filtered_query(db, search, violation_type, location, status, task_id, date_
     return query
 
 
-@router.get("", response_model=Dict[str, Any])
+@router.get("")
 def get_violations(
     search: Optional[str] = Query(None, description="Tìm biển số, loại xe hoặc mã hồ sơ"),
     violation_type: Optional[str] = Query(None, description="Tên hoặc mã loại vi phạm (VD: 'Vượt đèn đỏ' / 'RED_LIGHT')"),

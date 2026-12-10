@@ -22,6 +22,7 @@ from api.deps import get_current_user, require_admin
 from api.cleanup import delete_task_results, delete_video_if_orphan
 from api.locations import video_frame_jpeg
 from schemas.violation import violation_to_response
+from utils.pipeline import MODEL_INFO, read_fps
 
 router = APIRouter(prefix="/api/v1/analyze", tags=["Analyze Video AI"])
 
@@ -48,13 +49,10 @@ def _find_sample_video() -> Optional[str]:
             return path
     return None
 
-# Thông tin mô tả từng mô hình: (tên hiển thị, file weights, module chứa biến `model`)
-from utils.pipeline import MODEL_INFO  # noqa: E402  (khai báo duy nhất, dùng chung với main.py)
-
 
 def _model_classes(module_name: str) -> list:
-    """Tên class của mô hình nếu đã được nạp (không ép nạp model chỉ để đọc tên). Module có CLASSES (VD đèn giao
-    thông lấy từ mô hình gộp) -> chỉ liệt kê các lớp hệ thống thực sự dùng."""
+    """Tên class của mô hình nếu đã được nạp (không ép nạp model chỉ để đọc tên). Module có CLASSES (đèn giao
+    thông) -> chỉ liệt kê các lớp hệ thống thực sự dùng."""
     mod = sys.modules.get(module_name)
     names = getattr(mod, "CLASSES", None) or getattr(getattr(mod, "model", None), "names", None) or {}
     return list(names.values()) if isinstance(names, dict) else list(names)
@@ -65,8 +63,7 @@ def _video_meta(path: str) -> dict:
     try:
         if not cap.isOpened():
             return {}
-        raw_fps = cap.get(cv2.CAP_PROP_FPS)
-        fps = raw_fps if 0 < raw_fps <= 120 else 30.0
+        fps = read_fps(cap)
         frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         return {
             "width": int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or None,

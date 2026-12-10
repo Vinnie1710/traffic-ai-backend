@@ -45,7 +45,7 @@ quản trị còn dùng mật khẩu `123456` của phiên bản cũ.
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Tài khoản quản trị đầu tiên |
 | `AUTO_APPROVE_REGISTRATION` | `1`: tài khoản đăng ký được kích hoạt ngay |
 | `SAMPLE_VIDEO` | Video cho nút *Dùng video mẫu* (mặc định tìm `sample.mp4`, `21s_vidnew.mov` trong thư mục backend) |
-| `VEHICLE_WEIGHTS`, `COMBINED_WEIGHTS` (đèn giao thông), `LICENSE_PLATE_WEIGHTS`, `OCR_WEIGHTS` | Đổi file trọng số (mặc định trong `weights/`; OCR là file `.onnx`) |
+| `VEHICLE_WEIGHTS`, `TRAFFIC_LIGHT_WEIGHTS`, `LICENSE_PLATE_WEIGHTS`, `OCR_WEIGHTS` | Đổi file trọng số (mặc định trong `weights/`; OCR là file `.onnx`) |
 | `CORS_ORIGINS`, `CROSS_SITE_COOKIE` | Khi frontend ở tên miền khác (VD Vercel + Cloudflare Tunnel) |
 
 ## Cấu trúc

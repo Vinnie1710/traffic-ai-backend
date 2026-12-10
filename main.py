@@ -23,7 +23,7 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(errors="replace")
 
 from utils.labels import VIOLATION_TYPES, classify_reason
-from utils.pipeline import TrafficPipeline, VideoFrames, check_frames_read, open_video
+from utils.pipeline import TrafficPipeline, VideoFrames, check_frames_read, open_video, read_fps
 
 
 def violation_label(v: dict) -> str:
@@ -97,8 +97,7 @@ def run(video_path: str, zones: dict, output_path: str | None = None) -> None:
     cap = open_video(video_path)
     if not cap.isOpened():
         raise RuntimeError(f"Không mở được video {video_path}")
-    raw_fps = cap.get(cv2.CAP_PROP_FPS)
-    fps = raw_fps if 0 < raw_fps <= 120 else 30.0
+    fps = read_fps(cap)
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
     pipeline = TrafficPipeline(fps, zones)            # video 50 / 60 fps: xử lý ~25 khung/giây

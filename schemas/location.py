@@ -34,7 +34,6 @@ class LocationCreate(LocationBase):
 
 class LocationUpdate(LocationBase):
     """PUT: gửi đầy đủ thông tin địa điểm."""
-    pass
 
 
 class LocationZones(BaseModel):

@@ -56,6 +56,22 @@ def _paste_cover(canvas, img, x, y, w, h, anchor_y=0.3):
     canvas[y:y + h, x:x + w] = resized[oy:oy + h, ox:ox + w]
 
 
+def _paste_fit(canvas, img, x, y, w, h, center_y=False) -> bool:
+    """Dán ảnh VỪA TRONG ô (x, y, w, h), giữ tỷ lệ, viền mảnh ôm sát ảnh (ảnh biển số).
+    center_y: căn giữa theo chiều dọc (mặc định sát mép trên). False nếu không có ảnh."""
+    if img is None or img.size == 0:
+        return False
+    ih, iw = img.shape[:2]
+    s = min(w / iw, h / ih)
+    nw, nh = max(1, round(iw * s)), max(1, round(ih * s))
+    if center_y:
+        y += (h - nh) // 2
+    interp = cv2.INTER_AREA if nw < iw else cv2.INTER_LANCZOS4
+    canvas[y:y + nh, x:x + nw] = cv2.resize(img, (nw, nh), interpolation=interp)
+    cv2.rectangle(canvas, (x, y), (x + nw, y + nh), C_LINE, 1)
+    return True
+
+
 def make_vehicle_crop(frame, bbox, orig_frame=None, pad=0.12, min_height=240):
     """
     Ảnh cận cảnh xe + người lái (bằng chứng vượt đèn đỏ): cắt quanh khung xe, nới thêm `pad` mỗi bên,
@@ -299,18 +315,7 @@ class ViolationSidebar:
                 pad = 9
                 area_w, area_h = 84, self.LIVE_CARD_H - 2 * pad
                 px, py = x1 + pad, y1 + pad
-                crop = it.get("plate_crop")
-                if crop is not None and crop.size > 0:
-                    ph, pw = crop.shape[:2]
-                    s = min(area_w / float(pw), area_h / float(ph))
-                    iw, ih = max(1, int(round(pw * s))), max(1, int(round(ph * s)))
-                    oy = py + (area_h - ih) // 2
-                    try:
-                        interp = cv2.INTER_AREA if iw < pw else cv2.INTER_LANCZOS4
-                        canvas[oy:oy + ih, px:px + iw] = cv2.resize(crop, (iw, ih), interpolation=interp)
-                    except Exception:
-                        cv2.rectangle(canvas, (px, oy), (px + iw, oy + ih), C_RAISED, -1)
-                    cv2.rectangle(canvas, (px, oy), (px + iw, oy + ih), C_LINE, 1)
+                _paste_fit(canvas, it.get("plate_crop"), px, py, area_w, area_h, center_y=True)
                 col_x = px + area_w + 14
                 col_r = x2 - pad
                 T.add(col_x, y1 + 26, T.fit(it.get("plate_text") or "—", col_r - col_x, 17, "mono-medium"),
@@ -361,18 +366,7 @@ class ViolationSidebar:
 
         # Ảnh biển số: giữ đúng tỷ lệ, khung ôm sát ảnh
         area_w, area_h = (76 if has_subject else 88), min(52, content_h)
-        plate_crop = item.get("plate_crop")
-        if plate_crop is not None and plate_crop.size > 0:
-            ph, pw = plate_crop.shape[:2]
-            s = min(area_w / float(pw), area_h / float(ph))
-            iw, ih = max(1, int(round(pw * s))), max(1, int(round(ph * s)))
-            try:
-                interp = cv2.INTER_AREA if iw < pw else cv2.INTER_LANCZOS4
-                canvas[top:top + ih, x:x + iw] = cv2.resize(plate_crop, (iw, ih), interpolation=interp)
-            except Exception:
-                cv2.rectangle(canvas, (x, top), (x + iw, top + ih), C_RAISED, -1)
-            cv2.rectangle(canvas, (x, top), (x + iw, top + ih), C_LINE, 1)
-        else:
+        if not _paste_fit(canvas, item.get("plate_crop"), x, top, area_w, area_h):
             cv2.rectangle(canvas, (x, top), (x + area_w, top + area_h), C_RAISED, -1)
             T.add(x + 10, top + area_h // 2 + 4, "Chưa có ảnh", C_T3, 11)
 

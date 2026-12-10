@@ -6,7 +6,6 @@
 import os
 from typing import Any, cast
 
-import numpy as np
 import torch
 from ultralytics.engine.results import Results
 
@@ -41,8 +40,3 @@ else:
 def as_results(output: Any) -> list[Results]:
     """Kết quả predict()/track() (stream=False) -> list[Results]."""
     return cast(list[Results], list(output))
-
-
-def to_numpy(value: Any) -> np.ndarray:
-    """Tensor (CPU/GPU) hoặc ndarray -> ndarray."""
-    return value.cpu().numpy() if hasattr(value, "cpu") else np.asarray(value)

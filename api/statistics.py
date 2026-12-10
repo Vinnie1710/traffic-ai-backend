@@ -72,6 +72,5 @@ def get_statistics_summary(db: Session = Depends(get_db)):
             "vehicle": model_pct("Vehicle", avg_vehicle),
             "trafficLight": model_pct("Traffic Light", avg_light),
             "plateOcr": model_pct("License Plate", avg_plate),
-            "overall": _round(avg_overall),
         },
     }

@@ -18,9 +18,8 @@ LICENSE_PLATE_WEIGHTS = _resolve("LICENSE_PLATE_WEIGHTS", "weights/biensoxe (1).
 # Đọc chữ biển số: mô hình OCR biển số fast-plate-ocr cct-s-v2-global (ONNX, MIT) — xem models/ocr.py
 OCR_WEIGHTS = _resolve("OCR_WEIGHTS", "weights/cct_s_v2_global.onnx")
 
-# Đèn giao thông: mô hình riêng dengiaothong, 9 lớp đèn (models/traffic_light.py).
-# Biến môi trường giữ tên COMBINED_WEIGHTS như cũ để .env đang có vẫn dùng được.
-TRAFFIC_LIGHT_WEIGHTS = _resolve("COMBINED_WEIGHTS", "weights/dengiaothong (1).pt")
+# Đèn giao thông: 9 lớp đèn (models/traffic_light.py)
+TRAFFIC_LIGHT_WEIGHTS = _resolve("TRAFFIC_LIGHT_WEIGHTS", "weights/dengiaothong (1).pt")
 
 
 def weight_label(path: str) -> str:
