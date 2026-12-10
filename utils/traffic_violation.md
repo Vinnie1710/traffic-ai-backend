@@ -14,8 +14,9 @@ Mỗi camera (mỗi địa điểm) có các vùng vẽ sẵn trên khung hình 
 | Đi thẳng | `straight` | Phần giao lộ ngay sau làn chờ mà xe đi qua |
 | Rẽ trái | `left` | Lối ra bên trái, gồm cả quay đầu |
 | Rẽ phải | `right` | Lối ra bên phải |
+| ROI đèn tín hiệu | `lights` | Khung ôm sát từng cột / bóng đèn: loại (`round` đèn tròn, `arrow` mũi tên) + các vùng ra đèn đó điều khiển (`controls`) |
 
-Cần làn chờ và ít nhất một vùng ra. Không dùng AI phát hiện vạch dừng: vạch dừng chính là mép trên của làn chờ.
+Cần làn chờ, ít nhất một vùng ra, và **mỗi vùng ra có ít nhất một ROI đèn** điều khiển. Không dùng AI phát hiện vạch dừng: vạch dừng chính là mép trên của làn chờ.
 Một xe bị xét khi:
 
 1. Xuất hiện trong **làn chờ** (vùng `bottom`).
@@ -42,38 +43,46 @@ xe đi thẳng thật đã đi ≥ 1,63 thân xe khi bị mất dấu; xe đang 
 
 ## 2. Luật đèn
 
-| Hướng | Cấm khi | Được phép khi |
-|---|---|---|
-| Đi thẳng | đèn tròn đỏ | mọi trường hợp khác (vàng không phạt) |
-| Rẽ trái / phải | mũi tên đỏ của hướng đó; hoặc không có mũi tên và đèn tròn đỏ | mũi tên xanh của hướng đó |
+Không dùng mô hình nhận diện đèn. Màu từng ROI đèn đọc từ điểm ảnh (`LightReader`, `classify_light`), trên khung
+**gốc** (đèn ở xa chỉ vài chục điểm ảnh trên khung 720p): điểm ảnh *sáng* (V ≥ 170) và *đậm màu* (S ≥ 80) được
+đếm theo dải sắc độ đỏ (H 0–8, 165–179), vàng (9–32), xanh (40–100); màu nhiều nhất phải chiếm ≥ 3% diện tích ROI,
+ít hơn là đèn tắt. Thử trên 1phut.mov, 5 cột đèn, 20 s đầu: mốc đổi màu lệch ≤ 0,1 s so với mô hình đèn cũ.
+
+Màu của mỗi **hướng** lấy từ các ROI đèn gán cho vùng ra đó:
+
+1. có **mũi tên** đang sáng → theo mũi tên;
+2. không thì theo **đèn tròn**;
+3. nhiều đèn cùng loại: có đỏ → đỏ, rồi xanh, rồi vàng. Không đèn nào sáng → chưa biết (không phạt).
+
+Hướng **bị cấm khi màu của hướng đó là đỏ**; vàng không phạt (không đo được quãng phanh). Ví dụ 1phut.mov: mũi tên
+rẽ phải chỉ sáng xanh nhấp nháy trong pha đỏ, pha xanh thì tắt → hướng rẽ phải theo đèn tròn.
 
 ## 3. Trường hợp đặc biệt
 
 | Tình huống | Kết luận |
 |---|---|
-| Qua vạch khi đèn tròn đỏ rồi đứng yên (đi < 15 px) quá 5 giây | Vi phạm *không dừng đúng vạch* |
+| Qua vạch khi đèn hướng đi thẳng đỏ (giao lộ không có vùng Đi thẳng: mọi hướng đỏ) rồi đứng yên (đi < 15 px) quá 5 giây | Vi phạm *không dừng đúng vạch* |
 | Mất dấu trong vùng Đi thẳng, đã ra khỏi làn chờ ≥ 1,5 thân xe | Đi thẳng |
 | Mất dấu khi chưa rõ hướng (thường ngay sát vạch, giữa đám xe máy) | Chỉ vi phạm nếu đèn lúc qua vạch **cấm mọi hướng** có vùng ra, ví dụ đèn đỏ không có mũi tên xanh. Ngược lại không kết luận |
 
 Đã thử và bỏ hai cách vì phạt oan xe đang rẽ trên 4 video mẫu: coi "mất dấu trong vùng Đi thẳng" là đi thẳng bất kể
 đi được bao xa, và đoán hướng theo "vùng gần nhất".
 
-## 4. Đèn tín hiệu ổn định (`_smooth_lights`)
+## 4. Đèn tín hiệu ổn định (`_update_lights`)
 
-Mô hình đèn hay nhận nhầm 1–2 khung (lúc đèn LED chuyển màu) và hay bỏ sót một bóng đèn vài khung:
+Đèn LED nhấp nháy theo nguồn điện nên có khung chụp trúng lúc bóng tắt; lúc chuyển màu có 1–2 khung lẫn màu:
 
-- Ngưỡng tin cậy 0,5: bóng tối lúc chuyển màu bị nhận nhầm thành đỏ chỉ đạt 0,25–0,37.
-- Một màu phải thấy ≥ 3 lần trong 0,5 giây mới được tính.
-- Mỗi bóng đèn (tròn / mũi tên trái / mũi tên phải) tạm không thấy vẫn giữ màu cuối trong 5 giây. Trong cùng một
-  bóng, màu thấy ổn định gần nhất thắng (đèn vừa đổi màu).
+- Một màu phải đọc ra ≥ 3 lần trong 0,5 giây mới được tính.
+- Mỗi ROI đèn tạm tối (nhấp nháy, bị xe cao che) vẫn giữ màu cuối trong 5 giây. Màu thấy ổn định gần nhất thắng
+  (đèn vừa đổi màu).
 
 ## 5. Tham số (đầu file)
 
 | Tên | Giá trị | Ý nghĩa |
 |---|---|---|
-| `LIGHT_CONF_THRESH` | 0,5 | độ tin cậy tối thiểu của đèn |
-| `LIGHT_CONFIRM_SEC`, `LIGHT_CONFIRM_HITS` | 0,5 s, 3 | chống nhận nhầm đèn thoáng qua |
-| `LIGHT_HOLD_SEC` | 5 s | giữ màu bóng đèn tạm không thấy |
+| `LIGHT_CONFIRM_SEC`, `LIGHT_CONFIRM_HITS` | 0,5 s, 3 | chống đọc nhầm màu đèn thoáng qua |
+| `LIGHT_HOLD_SEC` | 5 s | giữ màu ROI đèn tạm tối |
+| `LIGHT_MIN_V`, `LIGHT_MIN_S`, `LIGHT_MIN_AREA` | 170, 80, 3% | điểm ảnh đèn đang sáng; diện tích tối thiểu của màu |
 | `LINE_BAND_PX` | 6 px | tâm đáy xe phải ra ngoài làn chờ quá 6 px mới tính là đã ra (chống rung khung) |
 | `CROSS_CONFIRM_FRAMES` | 3 | số khung liên tiếp ở ngoài làn chờ để xác nhận đã qua vạch |
 | `STILL_PX` | 15 px | đi chưa tới mức này sau 5 s = đứng yên |
@@ -86,16 +95,19 @@ Mô hình đèn hay nhận nhầm 1–2 khung (lúc đèn LED chuyển màu) và
 
 ```python
 tracker = TrafficViolationTracker(fps, zones, frame_size=(1280, 720), observe_seconds=5.0)
-tracker.update(frame_idx, vehicle_boxes, vehicle_names, traffic_light_boxes, light_names)  # mỗi khung hình
+reader = LightReader([lt["points"] for lt in zones["lights"]])    # đọc màu các ROI đèn
+tracker.update(frame_idx, vehicle_boxes, vehicle_names, light_colors=reader.read(orig_frame))  # mỗi khung hình
 tracker.plate_candidates(vehicle_boxes)                # xe ở làn chờ / có thể / đã vi phạm -> đọc biển (tới khi chốt)
-tracker.draw_visuals(frame, frame_idx)                 # vẽ các vùng, khung xe, bảng thống kê
+tracker.draw_visuals(frame, frame_idx)                 # vẽ các vùng, viền ROI đèn, khung xe, bảng thống kê
+tracker.states, tracker.light_states                   # màu theo hướng đi / theo từng ROI đèn
 tracker.forget_stale(frame_idx)                        # mỗi giây: bỏ xe đã rời khung hình > 10 s, trả về các ID
 tracker.vehicles[track_id]                              # status, reason, bbox, class_name, direction
 tracker.violation_count, tracker.legitimate_turn_count
 ```
 
 `zones` lấy từ cột `locations.zones` (JSON, tọa độ tỉ lệ 0..1):
-`{"bottom": [[x, y], ...], "left": [...], "straight": [...], "right": [...]}`. Hướng nào giao lộ không có thì bỏ trống.
+`{"bottom": [[x, y], ...], "left": [...], "straight": [...], "right": [...], "lights": [{"points": [[x, y], ...],
+"kind": "round" | "arrow", "controls": ["left", "straight", "right"]}, ...]}`. Hướng nào giao lộ không có thì bỏ trống.
 
 ## 7. Màu trên video kết quả
 
@@ -103,6 +115,7 @@ tracker.violation_count, tracker.legitimate_turn_count
 |---|---|
 | Vùng Đi thẳng / Rẽ trái / Rẽ phải | nền + viền theo đèn **hiện tại** của hướng đó: xanh (được đi), vàng (đèn vàng), đỏ (cấm), xám (chưa thấy đèn); không ghi chữ |
 | Vùng Làn chờ | viền xanh ngọc, không tô nền, không ghi chữ |
+| ROI đèn tín hiệu | viền theo màu đèn **đang sáng** (đã làm mượt): đỏ / vàng / xanh, xám khi chưa đọc được màu |
 | Khung xe ở làn chờ | xám mảnh |
 | Khung xe đã qua vạch, chưa vào vùng ra | vàng |
 | Khung xe trong vùng ra / đã kết luận | **xanh** nếu hướng đó được phép, **đỏ** nếu bị cấm |
@@ -120,3 +133,7 @@ vùng nền đỏ, đúng luật. Xe trong vùng Đi thẳng mà sau đó rẽ t
 - Rẽ trái / Rẽ phải: lối ra hai bên, vẽ **sát hoặc chồng nhẹ lên cạnh vùng Đi thẳng**. Nếu có khe hở, xe rẽ đi qua
   khe hở dễ bị mất dấu trước khi tới vùng rẽ (trình vẽ có cảnh báo). Vùng rẽ được ưu tiên nên chồng lên vùng Đi
   thẳng không sao; chỉ làn chờ là không được chồng lên vùng khác.
+- ROI đèn: vẽ **ôm sát mặt đèn** (bóng đèn / cụm mũi tên), không lấy trời, tán cây, biển báo phía sau — chỗ sáng
+  màu đỏ / vàng / xanh khác trong ROI có thể bị đọc nhầm là đèn. Mỗi bóng đèn có ý nghĩa khác nhau vẽ một ROI riêng
+  (đèn tròn, mũi tên trái, mũi tên phải) rồi gán đúng vùng ra: đèn tròn thường điều khiển mọi hướng, mũi tên chỉ
+  hướng của nó.

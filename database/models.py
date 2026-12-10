@@ -141,7 +141,7 @@ class TaskModelStat(Base):
     __tablename__ = "task_model_stats"
 
     task_id: Mapped[str] = mapped_column(String(16), ForeignKey("analysis_tasks.id"), primary_key=True)
-    model_name: Mapped[str] = mapped_column(Unicode(50), primary_key=True)     # 'Vehicle', 'Traffic Light', ...
+    model_name: Mapped[str] = mapped_column(Unicode(50), primary_key=True)     # 'Vehicle', 'License Plate'
     weight_file: Mapped[str] = mapped_column(Unicode(100), nullable=False)
     detections: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     avg_confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # 0..1, NULL nếu không có
@@ -186,7 +186,7 @@ class Violation(Base):
     # Độ tin cậy (%), NULL nếu mô hình không cung cấp
     confidence_overall: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     confidence_vehicle: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
-    confidence_light: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    confidence_light: Mapped[Optional[float]] = mapped_column(Float, nullable=True)   # hồ sơ cũ (mô hình đèn); nay NULL
     confidence_plate: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
 
     status: Mapped[str] = mapped_column(Unicode(50), nullable=False, default=STATUS_PENDING, index=True)

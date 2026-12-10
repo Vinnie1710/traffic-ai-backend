@@ -3,7 +3,9 @@
 #   Cách chạy:  python main.py "video 18s.mp4" --zones vung_ra.json                (ghi output_1.mp4, output_2.mp4, ...)
 #               python main.py "video 18s.mp4" ket_qua.mp4 --zones vung_ra.json    (chọn tên video kết quả)
 # vung_ra.json: các vùng của camera, tọa độ tỉ lệ 0..1 (giống cột locations.zones vẽ ở trang Địa điểm), VD:
-#   {"bottom": [[0.2, 0.52], [0.7, 0.52], [0.9, 1.0], [0.0, 1.0]], "left": [...], "straight": [...], "right": [...]}
+#   {"bottom": [[0.2, 0.52], [0.7, 0.52], [0.9, 1.0], [0.0, 1.0]], "left": [...], "straight": [...], "right": [...],
+#    "lights": [{"points": [[0.41, 0.17], [0.42, 0.17], [0.42, 0.2], [0.41, 0.2]], "kind": "round",
+#                "controls": ["left", "straight", "right"]}, ...]}      (ROI đèn: mỗi vùng ra phải có đèn điều khiển)
 # Không bao giờ ghi đè video kết quả của lần chạy trước.
 import argparse
 import json
@@ -130,7 +132,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Phân tích vượt đèn đỏ trên 1 video")
     parser.add_argument("video", help="đường dẫn video đầu vào")
     parser.add_argument("output", nargs="?", help="tên video kết quả (mặc định output_N.mp4)")
-    parser.add_argument("--zones", required=True, help="file JSON: làn chờ (bottom) + vùng ra left / straight / right")
+    parser.add_argument("--zones", required=True,
+                        help="file JSON: làn chờ (bottom) + vùng ra left / straight / right + ROI đèn (lights)")
     args = parser.parse_args()
     with open(args.zones, encoding="utf-8") as f:
         run(args.video, json.load(f), args.output)

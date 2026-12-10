@@ -11,6 +11,7 @@ from typing import Optional
 import cv2
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
+from pydantic import ValidationError
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
@@ -21,6 +22,7 @@ from api.analysis_runner import CANCEL_REQUESTS, process_video_task
 from api.deps import get_current_user, require_admin
 from api.cleanup import delete_task_results, delete_video_if_orphan
 from api.locations import video_frame_jpeg
+from schemas.location import LocationZonesInput
 from schemas.violation import violation_to_response
 from utils.pipeline import MODEL_INFO, read_fps
 
@@ -51,10 +53,9 @@ def _find_sample_video() -> Optional[str]:
 
 
 def _model_classes(module_name: str) -> list:
-    """Tên class của mô hình nếu đã được nạp (không ép nạp model chỉ để đọc tên). Module có CLASSES (đèn giao
-    thông) -> chỉ liệt kê các lớp hệ thống thực sự dùng."""
+    """Tên class của mô hình nếu đã được nạp (không ép nạp model chỉ để đọc tên)."""
     mod = sys.modules.get(module_name)
-    names = getattr(mod, "CLASSES", None) or getattr(getattr(mod, "model", None), "names", None) or {}
+    names = getattr(getattr(mod, "model", None), "names", None) or {}
     return list(names.values()) if isinstance(names, dict) else list(names)
 
 
@@ -193,9 +194,18 @@ def _location_with_zones(db: Session, location_id: Optional[int]) -> Location:
     if not location.zones:
         raise HTTPException(
             status_code=400,
-            detail=f"Địa điểm '{location.name}' chưa vẽ vùng giám sát (làn chờ, rẽ trái / đi thẳng / rẽ phải). "
-                   "Bấm 'Vẽ vùng' ở trang Phân tích video rồi phân tích lại.",
+            detail=f"Địa điểm '{location.name}' chưa vẽ vùng giám sát (làn chờ, rẽ trái / đi thẳng / rẽ phải, "
+                   "ROI đèn tín hiệu). Bấm 'Vẽ vùng' ở trang Phân tích video rồi phân tích lại.",
         )
+    try:            # vùng vẽ trước khi có ROI đèn / chưa gán đèn cho vùng ra -> chưa phân tích được
+        LocationZonesInput.model_validate_json(location.zones)
+    except ValidationError as exc:
+        reason = "; ".join(str(e["msg"]).removeprefix("Value error, ") for e in exc.errors())
+        raise HTTPException(
+            status_code=400,
+            detail=f"Vùng giám sát của địa điểm '{location.name}' chưa đủ: {reason}. "
+                   "Bấm 'Vẽ vùng' ở trang Phân tích video, vẽ ROI đèn và gán đèn cho từng vùng ra rồi phân tích lại.",
+        ) from None
     return location
 
 

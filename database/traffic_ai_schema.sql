@@ -126,7 +126,7 @@ GO
 IF OBJECT_ID(N'dbo.task_model_stats', N'U') IS NULL
 CREATE TABLE [dbo].[task_model_stats] (
     [task_id]        VARCHAR(16)  NOT NULL CONSTRAINT [FK_task_model_stats_tasks] FOREIGN KEY REFERENCES [dbo].[analysis_tasks]([id]),
-    [model_name]     NVARCHAR(50) NOT NULL,                 -- 'Vehicle', 'Traffic Light', ...
+    [model_name]     NVARCHAR(50) NOT NULL,                 -- 'Vehicle', 'License Plate'
     [weight_file]    NVARCHAR(100) NOT NULL,
     [detections]     INT NOT NULL CONSTRAINT [DF_task_model_stats_detections] DEFAULT 0,
     [avg_confidence] FLOAT NULL,                            -- 0..1

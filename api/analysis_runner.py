@@ -185,9 +185,8 @@ def _save_violation(db: Session, task: AnalysisTask, pipeline, item: dict, evide
 
     vsec = round(item["frame_idx"] / pipeline.fps, 2)
     conf_vehicle = pipeline.avg_conf_pct("Vehicle")
-    conf_light = pipeline.avg_conf_pct("Traffic Light")
     conf_plate = pipeline.plates.confidence_pct(tid, item["plate_text"])
-    available = [c for c in (conf_vehicle, conf_light, conf_plate) if c is not None]
+    available = [c for c in (conf_vehicle, conf_plate) if c is not None]
 
     violation = Violation(
         violation_code=next_violation_code(db),
@@ -202,7 +201,6 @@ def _save_violation(db: Session, task: AnalysisTask, pipeline, item: dict, evide
         occurred_at=base_time + datetime.timedelta(seconds=vsec),
         confidence_overall=round(sum(available) / len(available), 1) if available else None,
         confidence_vehicle=conf_vehicle,
-        confidence_light=conf_light,
         confidence_plate=conf_plate,
         status=STATUS_PENDING,
         evidence_image=f"/static/evidence/{evidence_fname}",
@@ -230,7 +228,6 @@ def _refresh_saved_plates(pipeline, saved) -> None:
             violation.plate_crop_image = f"/static/evidence/{plate_fname}"
         violation.license_plate = item["plate_text"]
         violation.confidence_plate = pipeline.plates.confidence_pct(item["track_id"], item["plate_text"])
-        parts = [c for c in (violation.confidence_vehicle, violation.confidence_light, violation.confidence_plate)
-                 if c is not None]
+        parts = [c for c in (violation.confidence_vehicle, violation.confidence_plate) if c is not None]
         violation.confidence_overall = round(sum(parts) / len(parts), 1) if parts else None
         item["plate_updated"] = False

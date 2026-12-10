@@ -34,7 +34,7 @@ def _ai_device() -> dict:
 
 
 def _model_files() -> list[dict]:
-    """Các file trọng số mà pipeline thực sự nạp (phương tiện, đèn giao thông, biển số, OCR biển số)."""
+    """Các file trọng số mà pipeline thực sự nạp (phương tiện, biển số, OCR biển số)."""
     from models.weights import weight_label
     from utils.pipeline import MODEL_INFO, OCR_INFO
     entries = list(MODEL_INFO.items()) + [("OCR", OCR_INFO)]

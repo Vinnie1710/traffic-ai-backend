@@ -24,6 +24,9 @@
 #
 # Dùng đèn LÚC QUA VẠCH chứ không phải đèn hiện tại: xe vào giao lộ khi đèn xanh / vàng rồi đèn mới chuyển đỏ
 # là hợp lệ. Xe qua vạch khi đèn đỏ rồi đứng yên trong giao lộ quá observe_seconds: vi phạm dừng sai vạch.
+#
+# ĐÈN TÍN HIỆU: không dùng mô hình nhận diện đèn. Người dùng vẽ ROI ôm sát từng cột / bóng đèn (zones['lights']), mỗi
+# ROI có loại (đèn tròn / mũi tên) và các vùng ra nó điều khiển; màu đọc từ điểm ảnh trong ROI (LightReader).
 import math
 from collections import deque
 
@@ -31,12 +34,18 @@ import cv2
 import numpy as np
 
 # ───────────────────────────── Tham số ─────────────────────────────
-# Đèn LED lúc chuyển màu tắt ~0.4 s, mô hình hay nhận nhầm bóng tối đó thành đèn đỏ với độ tin cậy 0.25–0.37;
-# đèn sáng thật luôn >= 0.6 -> ngưỡng 0.5 loại được nhận nhầm mà không mất đèn thật.
-LIGHT_CONF_THRESH = 0.5
 LIGHT_CONFIRM_SEC = 0.5      # 1 màu phải thấy >= LIGHT_CONFIRM_HITS lần trong 0.5 s mới tính (chống nhầm thoáng qua)
 LIGHT_CONFIRM_HITS = 3
 LIGHT_HOLD_SEC = 5.0         # bóng đèn tạm không thấy (LED nháy, bị che) vẫn coi là sáng thêm 5 s
+# Điểm ảnh của bóng đèn ĐANG SÁNG (thang OpenCV HSV): sáng >= 170 và đậm màu >= 80. 1phut.mov (Hà Đông), 20 s đầu,
+# 5 cột đèn: mốc đổi màu lệch <= 0,1 s so với mô hình YOLO cũ; chặt hơn (sáng >= 230) bỏ sót đèn đỏ nhấp nháy, lỏng
+# hơn dễ lẫn tán cây / biển báo phía sau. Frontend (zone-editor/light-color.ts) dùng ĐÚNG các ngưỡng này để tô viền
+# ROI lúc vẽ: đổi một bên phải đổi bên kia.
+LIGHT_MIN_V = 170
+LIGHT_MIN_S = 80
+LIGHT_MIN_AREA = 0.03        # màu thắng phải chiếm >= 3% diện tích ROI, ít hơn = đèn tắt / không đọc được
+# Sắc độ OpenCV 0..179: đỏ quanh 0 (gồm 165..179), vàng (đèn LED vàng lên hình ngả cam), xanh (LED xanh ngả xanh ngọc)
+LIGHT_HUE_BANDS = {"red": ((0, 8), (165, 179)), "yellow": ((9, 32),), "green": ((40, 100),)}
 
 LINE_BAND_PX = 6             # tâm đáy xe phải ra ngoài làn chờ quá 6 px mới tính là "đã ra khỏi" (chống rung khung)
 CROSS_CONFIRM_FRAMES = 3     # số khung liên tiếp ở ngoài làn chờ để xác nhận đã qua vạch
@@ -70,57 +79,75 @@ class VehicleStatus:
 
 
 # ───────────────────────────── Đèn tín hiệu và luật ─────────────────────────────
-# Mỗi nhóm = một bóng đèn vật lý; trong một nhóm chỉ một màu sáng tại một thời điểm.
-LIGHT_GROUPS = (
-    ("red_light", "yellow_light", "green_light"),
-    ("red_left_arrow", "yellow_left_arrow", "green_left_arrow"),
-    ("red_right_arrow", "yellow_right_arrow", "green_right_arrow"),
-)
-LIGHT_LABELS = {label for group in LIGHT_GROUPS for label in group}
+# Trạng thái đèn theo HƯỚNG ĐI: {'LEFT' | 'STRAIGHT' | 'RIGHT': 'red' | 'yellow' | 'green' | None (chưa thấy đèn sáng)}.
+# Mỗi vùng ra lấy màu từ các ROI đèn được gán cho nó: MŨI TÊN đang sáng thì theo mũi tên, không thì theo ĐÈN TRÒN —
+# giữ đúng luật trước đây (mũi tên xanh -> được rẽ, mũi tên đỏ -> cấm, không có mũi tên -> theo đèn tròn), VD mũi tên
+# rẽ phải chỉ sáng xanh trong pha đỏ, pha xanh thì tắt và hướng rẽ phải theo đèn tròn.
+LIGHT_COLORS = ("red", "yellow", "green")
+LIGHT_KINDS = ("arrow", "round")       # thứ tự ưu tiên khi nhiều loại đèn cùng điều khiển 1 vùng ra
 
 
-def parse_traffic_lights(boxes, class_names, conf_thresh=LIGHT_CONF_THRESH) -> set:
-    """Các nhãn đèn đang sáng ở khung hình này, VD {'red_light', 'green_right_arrow'}."""
-    if boxes is None:
-        return set()
-    labels = (class_names.get(int(b.cls[0]), "") for b in boxes if float(b.conf[0]) >= conf_thresh)
-    return {label for label in labels if label in LIGHT_LABELS}
+def combine_colors(colors) -> str | None:
+    """Nhiều đèn cùng loại điều khiển 1 hướng (VD 2 cột mũi tên trái): có đèn đỏ -> đỏ, rồi xanh, rồi vàng."""
+    return next((c for c in ("red", "green", "yellow") if c in colors), None)
 
 
-def straight_allowed(lights) -> bool:
-    """Đi thẳng chỉ bị cấm khi đèn tròn đỏ (mũi tên đỏ chỉ cấm hướng rẽ của nó).
-    Đèn vàng: không phạt — hệ thống không đo được quãng phanh và không phân biệt được vàng nhấp nháy."""
-    return "red_light" not in lights
+def direction_allowed(states, direction) -> bool:
+    """Hướng bị cấm khi đèn của hướng đó đang ĐỎ. Vàng không phạt (hệ thống không đo được quãng phanh, không phân
+    biệt được vàng nhấp nháy); chưa thấy đèn nào của hướng đó sáng (None) cũng không phạt."""
+    return states.get(direction) != "red"
 
 
-def turn_allowed(lights, direction) -> bool:
-    """Rẽ trái / phải: mũi tên xanh hướng đó -> được; mũi tên đỏ hướng đó -> cấm; không có mũi tên -> theo đèn tròn."""
-    side = "left" if direction == "LEFT" else "right"
-    if f"green_{side}_arrow" in lights:
-        return True
-    if f"red_{side}_arrow" in lights:
-        return False
-    return "red_light" not in lights
+def stop_forbidden(states) -> bool:
+    """Điều kiện lỗi dừng sai vạch (qua vạch rồi đứng yên trong giao lộ): đèn hướng đi thẳng đỏ; địa điểm không có
+    vùng đi thẳng thì khi đèn mọi hướng đều đỏ."""
+    if "STRAIGHT" in states:
+        return states["STRAIGHT"] == "red"
+    return bool(states) and all(s == "red" for s in states.values())
 
 
-def direction_allowed(lights, direction) -> bool:
-    return straight_allowed(lights) if direction == "STRAIGHT" else turn_allowed(lights, direction)
+# ───────────────────────────── Đọc màu đèn từ điểm ảnh ─────────────────────────────
+# Thay cho mô hình YOLO nhận diện đèn: đếm điểm ảnh SÁNG + ĐẬM MÀU (bóng LED đang sáng) trong từng ROI đèn theo dải
+# sắc độ đỏ / vàng / xanh, trên khung GỐC độ phân giải cao (đèn ở xa chỉ vài chục điểm ảnh trên khung 720p).
+# Kết quả từng khung được làm mượt ở TrafficViolationTracker._update_lights (LED nhấp nháy theo nguồn điện).
+def classify_light(crop: np.ndarray, mask: np.ndarray) -> str | None:
+    """Ảnh BGR quanh 1 ROI + mặt nạ (True = trong ROI) -> 'red' | 'yellow' | 'green' | None (tắt / không rõ)."""
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    h = hsv[..., 0]
+    lit = mask & (hsv[..., 2] >= LIGHT_MIN_V) & (hsv[..., 1] >= LIGHT_MIN_S)
+    counts = {color: int(sum(np.count_nonzero(lit & (h >= lo) & (h <= hi)) for lo, hi in bands))
+              for color, bands in LIGHT_HUE_BANDS.items()}
+    color = max(counts, key=counts.__getitem__)
+    return color if counts[color] >= LIGHT_MIN_AREA * max(1, int(np.count_nonzero(mask))) else None
 
 
-def light_state(lights, direction):
-    """Màu đèn đang áp dụng cho một hướng: 'green' | 'yellow' | 'red', None nếu chưa thấy đèn.
-    Suy ra từ đúng luật direction_allowed -> màu luôn khớp với kết luận vi phạm."""
-    if not lights:
-        return None
-    if not direction_allowed(lights, direction):
-        return "red"
-    if direction != "STRAIGHT":
-        side = "left" if direction == "LEFT" else "right"
-        if f"green_{side}_arrow" in lights:
-            return "green"
-        if f"yellow_{side}_arrow" in lights:
-            return "yellow"
-    return "yellow" if "yellow_light" in lights else "green"
+class LightReader:
+    """Đọc màu các ROI đèn trên mỗi khung. polygons: [[[x, y], ...], ...] tọa độ tỉ lệ 0..1 của khung hình.
+    Mặt nạ từng ROI tính sẵn theo cỡ khung (khung gốc mọi khung cùng cỡ) -> mỗi khung chỉ cắt vài vùng nhỏ."""
+
+    def __init__(self, polygons):
+        self._polys = [np.asarray(p, dtype=np.float32) for p in polygons]
+        self._size = None
+        self._regions = []
+
+    def _prepare(self, width: int, height: int) -> None:
+        self._regions = []
+        for poly in self._polys:
+            pts = np.round(poly * [width, height]).astype(np.int32)
+            x0, y0 = np.maximum(pts.min(axis=0), 0)
+            x1, y1 = np.minimum(pts.max(axis=0) + 1, [width, height])
+            mask = np.zeros((max(1, y1 - y0), max(1, x1 - x0)), np.uint8)
+            cv2.fillPoly(mask, [(pts - [x0, y0]).astype(np.int32)], 255)
+            self._regions.append((int(x0), int(y0), int(x1), int(y1), mask > 0))
+        self._size = (width, height)
+
+    def read(self, frame: np.ndarray) -> list[str | None]:
+        """Màu đang sáng của từng ROI (cùng thứ tự polygons) trên khung `frame` (BGR, nên là khung gốc)."""
+        h, w = frame.shape[:2]
+        if self._size != (w, h):
+            self._prepare(w, h)
+        return [classify_light(frame[y0:y1, x0:x1], mask) if x1 > x0 and y1 > y0 else None
+                for x0, y0, x1, y1, mask in self._regions]
 
 
 def inside(polygon, point) -> bool:
@@ -140,7 +167,9 @@ def zones_to_pixels(zones, width, height) -> dict:
 class TrafficViolationTracker:
     def __init__(self, fps, zones, frame_size=(1280, 720), observe_seconds=5.0):
         """zones: các vùng của địa điểm, tọa độ tỉ lệ 0..1 —
-        {'bottom': [[x, y], ...], 'left': ..., 'straight': ..., 'right': ...}."""
+        {'bottom': [[x, y], ...], 'left': ..., 'straight': ..., 'right': ...,
+         'lights': [{'points': [[x, y], ...], 'kind': 'round' | 'arrow', 'controls': ['left', 'straight', ...]}, ...]}.
+        Mỗi vùng ra phải có ít nhất 1 ROI đèn điều khiển."""
         self.fps = max(float(fps), 1.0)
         self.zones = zones_to_pixels(zones, *frame_size)                # để vẽ
         bottom = self.zones.get("bottom")
@@ -148,6 +177,17 @@ class TrafficViolationTracker:
         if bottom is None or not self.exits:
             raise ValueError("Địa điểm chưa vẽ đủ vùng: cần làn chờ và ít nhất một vùng ra")
         self.bottom: np.ndarray = bottom                                # đa giác làn chờ (pixel), luôn có
+
+        # ROI đèn: đa giác pixel (để vẽ), loại, các vùng ra điều khiển. Màu do LightReader đọc.
+        lights = (zones or {}).get("lights") or []
+        w, h = frame_size
+        self.light_polys = [np.array([[x * w, y * h] for x, y in lt["points"]], dtype=np.int32) for lt in lights]
+        self.light_kinds = [lt.get("kind", "round") for lt in lights]
+        self.light_controls = [[n for n in lt.get("controls", []) if n in self.exits] for lt in lights]
+        uncontrolled = [ZONE_LABELS[n] for n in self.exits if not any(n in ctl for ctl in self.light_controls)]
+        if uncontrolled:
+            raise ValueError(f"Chưa vẽ / gán đèn tín hiệu cho vùng: {', '.join(uncontrolled)} "
+                             "(trang Phân tích video -> Vẽ vùng)")
         self.observe_seconds = float(observe_seconds)
         self.max_observe_frames = max(int(self.fps * self.observe_seconds), 20)
         self.lost_frames = max(int(self.fps * LOST_SEC), 10)
@@ -157,9 +197,11 @@ class TrafficViolationTracker:
         self.light_confirm_window = max(int(self.fps * LIGHT_CONFIRM_SEC), 3)
 
         self.vehicles = {}        # track_id -> thông tin xe (xem _new_vehicle)
-        self.lights = set()       # đèn ổn định ở khung hiện tại (tô màu vùng ra trên video)
-        self._light_hits = {}     # nhãn đèn -> deque các khung mô hình thấy nhãn đó gần đây
-        self._light_seen = {}     # nhãn đèn -> khung cuối cùng thấy nhãn đó ỔN ĐỊNH
+        # màu ổn định của từng ROI đèn (viền ROI trên video) / theo hướng đi (luật + tô vùng ra); None = chưa thấy sáng
+        self.light_states: list[str | None] = [None] * len(lights)
+        self.states: dict[str, str | None] = {ZONE_DIRECTIONS[n]: None for n in self.exits}
+        self._light_hits: list[dict[str, deque]] = [{c: deque() for c in LIGHT_COLORS} for _ in lights]  # khung đọc ra màu
+        self._light_seen: list[dict[str, int]] = [{} for _ in lights]   # màu -> khung cuối cùng thấy màu đó ỔN ĐỊNH
 
         self.violation_count = 0
         self.legitimate_turn_count = 0
@@ -186,13 +228,15 @@ class TrafficViolationTracker:
         return out
 
     def _may_violate(self, v) -> bool:
-        """Đèn lúc qua vạch cấm đi thẳng (cũng là điều kiện lỗi dừng sai vạch) hoặc cấm một hướng có vùng ra."""
-        lights = v["cross"][2]
-        return not straight_allowed(lights) or not all(direction_allowed(lights, ZONE_DIRECTIONS[n]) for n in self.exits)
+        """Đèn lúc qua vạch cấm một hướng có vùng ra, hoặc thoả điều kiện lỗi dừng sai vạch."""
+        states = v["cross"][2]
+        return stop_forbidden(states) or not all(direction_allowed(states, ZONE_DIRECTIONS[n]) for n in self.exits)
 
     # ── mỗi khung hình ──
-    def update(self, frame_idx, vehicle_boxes, vehicle_names, traffic_light_boxes, light_names):
-        lights = self.lights = self._smooth_lights(parse_traffic_lights(traffic_light_boxes, light_names), frame_idx)
+    def update(self, frame_idx, vehicle_boxes, vehicle_names, light_colors=None):
+        """light_colors: màu đọc được của từng ROI đèn ở khung này (LightReader.read, cùng thứ tự
+        zones['lights']); None = khung này không đọc đèn (giữ trạng thái ổn định)."""
+        states = self._update_lights(light_colors, frame_idx)
 
         for box in vehicle_boxes if vehicle_boxes is not None else []:
             if box.id is None:
@@ -213,7 +257,7 @@ class TrafficViolationTracker:
             if v["status"] == VehicleStatus.IGNORED and waiting:       # xe từ ngoài đi vào làn chờ
                 v.update(status=VehicleStatus.APPROACHING, reason="Tiếp cận vạch dừng")
             if v["status"] == VehicleStatus.APPROACHING:
-                self._check_crossing(v, pos, depth > LINE_BAND_PX, frame_idx, lights)
+                self._check_crossing(v, pos, depth > LINE_BAND_PX, frame_idx, states)
             elif v["status"] == VehicleStatus.OBSERVING:
                 self._check_exit(v, pos, frame_idx)
 
@@ -233,7 +277,7 @@ class TrafficViolationTracker:
             "status": VehicleStatus.APPROACHING if waiting else VehicleStatus.IGNORED,
             "reason": "Tiếp cận vạch dừng" if waiting else "Ngoài làn chờ (không xét)",
             "out_lane_streak": 0,
-            "cross": None,                   # (khung, vị trí, đèn) lúc qua vạch
+            "cross": None,                   # (khung, vị trí, màu đèn theo hướng đi) lúc qua vạch
             "in_straight": False,            # đã vào vùng đi thẳng (giao lộ) sau khi qua vạch
             "zone": None,                    # vùng ra xe đang đứng ở khung hiện tại (để tô màu khung xe)
             "out_streak": 0,                 # số khung liên tiếp đã ra khỏi vùng đi thẳng
@@ -241,13 +285,13 @@ class TrafficViolationTracker:
             "lost": False,
         }
 
-    def _check_crossing(self, v, pos, outside, frame_idx, lights):
+    def _check_crossing(self, v, pos, outside, frame_idx, states):
         """Ra khỏi làn chờ (qua mép trên = vạch dừng) CROSS_CONFIRM_FRAMES khung liên tiếp -> đã qua vạch."""
         if not outside:
             v["out_lane_streak"], v["cross"] = 0, None
             return
         if v["cross"] is None:                     # khung đầu tiên ra khỏi làn chờ = thời điểm qua vạch
-            v["cross"] = (frame_idx, pos, frozenset(lights))
+            v["cross"] = (frame_idx, pos, dict(states))
         v["out_lane_streak"] += 1
         if v["out_lane_streak"] >= CROSS_CONFIRM_FRAMES:
             v["status"] = VehicleStatus.OBSERVING
@@ -270,7 +314,7 @@ class TrafficViolationTracker:
             if v["out_streak"] >= self.leave_frames and self._went_straight_far(v):
                 self._resolve(v, "STRAIGHT", lights)
                 return
-        if (frame_idx - cross_frame >= self.max_observe_frames and not straight_allowed(lights)
+        if (frame_idx - cross_frame >= self.max_observe_frames and stop_forbidden(lights)
                 and math.dist(pos, cross_pos) < STILL_PX):
             self._mark_violation(v, f"Vi pham: Qua stopline va dung yen qua {self.observe_seconds:.1f}s khi den do")
 
@@ -321,7 +365,7 @@ class TrafficViolationTracker:
         Câu lý do giữ dạng không dấu: utils/labels.classify_reason và thanh bên dựa vào các cụm từ này."""
         v["direction"] = direction
         if direction == "STRAIGHT":
-            if straight_allowed(lights):
+            if direction_allowed(lights, "STRAIGHT"):
                 v.update(status=VehicleStatus.LEGAL_PASS, reason="Di thang hop le")
             else:
                 self._mark_violation(v, "Vi pham: Di thang khi den do")
@@ -341,30 +385,34 @@ class TrafficViolationTracker:
         v.update(status=VehicleStatus.VIOLATION, reason=reason)
         self.violation_count += 1
 
-    def _smooth_lights(self, raw, frame_idx) -> set:
+    def _update_lights(self, raw, frame_idx) -> dict:
         """
-        Trạng thái đèn ổn định theo từng bóng đèn (đèn tròn / mũi tên trái / mũi tên phải):
-        - Một màu chỉ được tính khi thấy >= LIGHT_CONFIRM_HITS lần trong LIGHT_CONFIRM_SEC (bỏ nhận nhầm 1–2 khung).
-        - Bóng đèn tạm không thấy vẫn giữ màu cuối trong LIGHT_HOLD_SEC (LED nháy, bị che).
-        - Trong cùng một bóng, màu thấy ổn định gần nhất thắng (đèn vừa đổi màu).
+        Màu ổn định của từng ROI đèn, rồi màu theo từng hướng đi (self.states):
+        - Một màu chỉ được tính khi đọc ra >= LIGHT_CONFIRM_HITS lần trong LIGHT_CONFIRM_SEC (bỏ đọc nhầm 1–2 khung).
+        - Đèn tạm tối (LED nhấp nháy theo nguồn điện, bị che) vẫn giữ màu cuối trong LIGHT_HOLD_SEC.
+        - Màu thấy ổn định gần nhất thắng (đèn vừa đổi màu).
+        - Mỗi hướng: mũi tên được gán đang có màu thì theo mũi tên, không thì theo đèn tròn (LIGHT_KINDS).
         """
-        for label in raw:
-            self._light_hits.setdefault(label, deque()).append(frame_idx)
-        for hits in self._light_hits.values():
-            while hits and frame_idx - hits[0] >= self.light_confirm_window:
-                hits.popleft()
-        for label in raw:
-            if len(self._light_hits[label]) >= LIGHT_CONFIRM_HITS:
-                self._light_seen[label] = frame_idx
+        for i, hits in enumerate(self._light_hits):
+            color = raw[i] if raw else None
+            for q in hits.values():
+                while q and frame_idx - q[0] >= self.light_confirm_window:
+                    q.popleft()
+            if color:
+                hits[color].append(frame_idx)
+                if len(hits[color]) >= LIGHT_CONFIRM_HITS:
+                    self._light_seen[i][color] = frame_idx
+            recent = {c: f for c, f in self._light_seen[i].items() if frame_idx - f <= self.light_hold_frames}
+            self.light_states[i] = max(recent, key=recent.__getitem__) if recent else None
 
-        lights = set()
-        for group in LIGHT_GROUPS:
-            recent = {l: self._light_seen[l] for l in group
-                      if frame_idx - self._light_seen.get(l, -10**9) <= self.light_hold_frames}
-            if recent:
-                newest = max(recent.values())
-                lights |= {l for l, f in recent.items() if f == newest}
-        return lights
+        for name in self.exits:
+            colors_by_kind = (
+                [s for s, k, ctl in zip(self.light_states, self.light_kinds, self.light_controls)
+                 if s and k == kind and name in ctl]
+                for kind in LIGHT_KINDS
+            )
+            self.states[ZONE_DIRECTIONS[name]] = next((combine_colors(c) for c in colors_by_kind if c), None)
+        return self.states
 
     # ───────────────────────────── Vẽ ─────────────────────────────
     STATE_COLORS = {"green": (80, 200, 60), "yellow": (0, 200, 255), "red": (60, 60, 235), None: (150, 150, 150)}  # BGR
@@ -388,8 +436,9 @@ class TrafficViolationTracker:
         return None
 
     def draw_visuals(self, frame, frame_idx):
-        """Vẽ các vùng (không ghi chữ; vùng ra tô màu theo đèn HIỆN TẠI của hướng đó), khung xe và bảng thống kê."""
-        exits = {n: (p.astype(np.int32), light_state(self.lights, ZONE_DIRECTIONS[n])) for n, p in self.exits.items()}
+        """Vẽ các vùng (không ghi chữ; vùng ra tô màu theo đèn HIỆN TẠI của hướng đó), viền ROI đèn theo màu đèn đang
+        sáng (xám = chưa đọc được màu), khung xe và bảng thống kê."""
+        exits = {n: (p.astype(np.int32), self.states.get(ZONE_DIRECTIONS[n])) for n, p in self.exits.items()}
         overlay = frame.copy()
         for pts, state in exits.values():
             cv2.fillPoly(overlay, [pts], self.STATE_COLORS[state])
@@ -398,6 +447,8 @@ class TrafficViolationTracker:
         cv2.polylines(frame, [self.bottom.astype(np.int32)], True, ZONE_COLORS["bottom"], 1, cv2.LINE_AA)
         for pts, state in exits.values():
             cv2.polylines(frame, [pts], True, self.STATE_COLORS[state], 2, cv2.LINE_AA)
+        for poly, state in zip(self.light_polys, self.light_states):
+            cv2.polylines(frame, [poly], True, self.STATE_COLORS[state], 2, cv2.LINE_AA)
 
         for v in self.vehicles.values():
             style = self._box_style(v) if frame_idx - v["last_frame"] <= 2 else None

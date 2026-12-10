@@ -1,7 +1,7 @@
 # api/locations.py
 # Quản lý địa điểm giám sát. Video upload bắt buộc phải gắn với một địa điểm trong bảng này.
-# Mỗi địa điểm có các VÙNG vẽ trên 1 khung hình của camera: làn chờ (xe nào được theo dõi) và lối ra
-# rẽ trái / đi thẳng / rẽ phải (hướng đi của xe) -> dùng khi phân tích vượt đèn đỏ.
+# Mỗi địa điểm có các VÙNG vẽ trên 1 khung hình của camera: làn chờ (xe nào được theo dõi), lối ra
+# rẽ trái / đi thẳng / rẽ phải (hướng đi của xe) và ROI đèn tín hiệu gán với các lối ra -> dùng khi phân tích vượt đèn đỏ.
 import json
 import os
 from typing import List
@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from database.connection import get_db
 from database.models import AnalysisTask, Location, Video, Violation
-from schemas.location import LocationCreate, LocationResponse, LocationUpdate, LocationZones
+from schemas.location import LocationCreate, LocationResponse, LocationUpdate, LocationZonesInput
 
 router = APIRouter(prefix="/api/v1/locations", tags=["Locations"])
 
@@ -97,8 +97,8 @@ def update_location(location_id: int, payload: LocationUpdate, db: Session = Dep
 
 
 @router.put("/{location_id}/zones", response_model=LocationResponse)
-def update_zones(location_id: int, payload: LocationZones, db: Session = Depends(get_db)):
-    """Lưu các vùng (tọa độ tỉ lệ 0..1). Áp dụng cho các lần phân tích sau, không đổi kết quả đã có."""
+def update_zones(location_id: int, payload: LocationZonesInput, db: Session = Depends(get_db)):
+    """Lưu các vùng + ROI đèn (tọa độ tỉ lệ 0..1). Áp dụng cho các lần phân tích sau, không đổi kết quả đã có."""
     loc = _get_or_404(db, location_id)
     loc.zones = json.dumps(payload.model_dump(exclude_none=True))
     db.commit()

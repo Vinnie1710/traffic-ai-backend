@@ -45,7 +45,7 @@ quản trị còn dùng mật khẩu `123456` của phiên bản cũ.
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Tài khoản quản trị đầu tiên |
 | `AUTO_APPROVE_REGISTRATION` | `1`: tài khoản đăng ký được kích hoạt ngay |
 | `SAMPLE_VIDEO` | Video cho nút *Dùng video mẫu* (mặc định tìm `sample.mp4`, `21s_vidnew.mov` trong thư mục backend) |
-| `VEHICLE_WEIGHTS`, `TRAFFIC_LIGHT_WEIGHTS`, `LICENSE_PLATE_WEIGHTS`, `OCR_WEIGHTS` | Đổi file trọng số (mặc định trong `weights/`; OCR là file `.onnx`) |
+| `VEHICLE_WEIGHTS`, `LICENSE_PLATE_WEIGHTS`, `OCR_WEIGHTS` | Đổi file trọng số (mặc định trong `weights/`; OCR là file `.onnx`) |
 | `CORS_ORIGINS`, `CROSS_SITE_COOKIE` | Khi frontend ở tên miền khác (VD Vercel + Cloudflare Tunnel) |
 
 ## Cấu trúc
@@ -56,10 +56,11 @@ main.py              Chạy pipeline trên 1 video từ dòng lệnh
 api/                 Các endpoint: auth, users (admin), analyze, violations (+ xuất Excel/PDF), locations, statistics, system
 api/analysis_runner.py   Chạy 1 lần phân tích video ở nền: đọc video -> pipeline -> lưu vi phạm, ảnh bằng chứng, video kết quả
 database/            Model SQLAlchemy, schema T-SQL, ERD, tài khoản (accounts.py), truy vấn dùng chung (lookups.py), seed, thêm cột mới
-models/              3 mô hình YOLO (phương tiện, đèn giao thông, dò biển số) + OCR biển số (fast-plate-ocr, ONNX chạy bằng PyTorch);
+models/              2 mô hình YOLO (phương tiện, dò biển số) + OCR biển số (fast-plate-ocr, ONNX chạy bằng PyTorch);
                      models/weights.py là nơi duy nhất khai báo file trọng số
 utils/pipeline.py    Xử lý 1 khung hình (dùng chung cho main.py và API); video > 37 fps chỉ xử lý ~25 khung/giây
-utils/traffic_violation.py   Xe rời làn chờ (= qua vạch) -> vào vùng ra nào -> đối chiếu đèn lúc qua vạch
+utils/traffic_violation.py   Đọc màu đèn từ điểm ảnh trong các ROI đèn (không dùng mô hình nhận diện đèn); xe rời làn
+                             chờ (= qua vạch) -> vào vùng ra nào -> đối chiếu đèn lúc qua vạch
 utils/plate_reader.py        Đọc biển số từng xe qua nhiều khung hình (dò biển + OCR) rồi bình chọn biển đúng nhất
 utils/violation_sidebar.py   Hồ sơ vi phạm của lần phân tích + vẽ thanh bên trên video kết quả
 utils/draw_style.py          Bảng màu + hình vẽ dùng chung cho thanh bên và bảng thống kê trên video
@@ -70,15 +71,18 @@ training/            Notebook Kaggle huấn luyện thêm OCR biển số trên 
 ### Quy tắc vượt đèn đỏ
 
 Mỗi địa điểm phải **vẽ vùng giám sát** trên một khung hình của camera ở trang *Địa điểm → Vẽ vùng* trước khi phân
-tích video: **làn chờ** (xe nào được theo dõi) và **lối ra** rẽ trái / đi thẳng / rẽ phải. Chi tiết thuật toán: [utils/traffic_violation.md](utils/traffic_violation.md).
+tích video: **làn chờ** (xe nào được theo dõi), **lối ra** rẽ trái / đi thẳng / rẽ phải và **ROI đèn tín hiệu**
+(khung ôm sát từng cột / bóng đèn, chọn loại *đèn tròn* hoặc *mũi tên* và gán các lối ra đèn đó điều khiển; mỗi lối
+ra phải có ít nhất một đèn). Màu đèn đọc trực tiếp từ điểm ảnh trong ROI; trên video kết quả viền ROI đèn đổi màu
+theo đèn, lối ra tô màu theo đèn của hướng đó. Chi tiết thuật toán: [utils/traffic_violation.md](utils/traffic_violation.md).
 
 Chỉ xét xe đi từ vùng làn chờ ra giao lộ. Mép trên của làn chờ chính là vạch dừng (phải vẽ đúng trên vạch sơn):
 không dùng AI phát hiện vạch, xe **rời khỏi làn chờ** là đã qua vạch. Hướng đi xác định theo vùng, **vùng rẽ được ưu tiên**: xe vào vùng
 Rẽ trái / Rẽ phải là rẽ; xe đi hết vùng Đi thẳng (phần giao lộ phía trước) mà không vào vùng rẽ là đi thẳng. Hướng
 đi được đối chiếu với **đèn tại lúc xe qua vạch**; đèn mới chuyển đỏ sau khi xe đã vào giao lộ không tạo vi phạm.
 
-- Đi thẳng chỉ bị cấm khi **đèn tròn đỏ**.
-- Rẽ trái / phải: được phép khi có mũi tên xanh của hướng đó, bị cấm khi có mũi tên đỏ của hướng đó, ngoài ra theo đèn tròn.
+- Mỗi hướng theo các đèn được gán cho lối ra đó: **mũi tên đang sáng thì theo mũi tên**, mũi tên tắt thì theo đèn tròn.
+- Hướng bị cấm khi đèn của hướng đó **đỏ** (vàng không phạt).
 - Qua vạch khi đèn đỏ rồi đứng yên quá 5 giây: lỗi *không dừng đúng vạch*.
 - Xe mất dấu trước khi vào vùng ra: chỉ kết luận vi phạm khi đèn lúc qua vạch cấm **mọi** hướng.
 

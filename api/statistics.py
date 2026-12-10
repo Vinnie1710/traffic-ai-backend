@@ -44,9 +44,9 @@ def get_statistics_summary(db: Session = Depends(get_db)):
     by_date = db.query(day, func.count(Violation.id)).group_by(day).order_by(day).all()
 
     # Độ tin cậy trung bình (%) trên các hồ sơ
-    avg_overall, avg_vehicle, avg_light, avg_plate = db.query(
+    avg_overall, avg_vehicle, avg_plate = db.query(
         func.avg(Violation.confidence_overall), func.avg(Violation.confidence_vehicle),
-        func.avg(Violation.confidence_light), func.avg(Violation.confidence_plate),
+        func.avg(Violation.confidence_plate),
     ).one()
     # Độ tin cậy từng mô hình: ưu tiên số liệu thật lúc phân tích (task_model_stats, 0..1), không có thì lấy từ hồ sơ
     model_avg = dict(
@@ -70,7 +70,6 @@ def get_statistics_summary(db: Session = Depends(get_db)):
         "byDate": [{"date": d.strftime("%d/%m/%Y"), "count": n} for d, n in by_date],
         "modelAccuracy": {
             "vehicle": model_pct("Vehicle", avg_vehicle),
-            "trafficLight": model_pct("Traffic Light", avg_light),
             "plateOcr": model_pct("License Plate", avg_plate),
         },
     }

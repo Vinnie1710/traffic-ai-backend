@@ -4,28 +4,24 @@
 #   - api/analyze.py    (phân tích từ giao diện web, lưu vi phạm vào database)
 # => Thêm / sửa tính năng nhận diện chỉ cần sửa 1 chỗ, hai luồng luôn cho kết quả giống nhau.
 #
-# Mỗi khung hình: chuẩn hoá 1280x720 + tăng nét -> 3 mô hình YOLO (phương tiện, biển số, đèn giao thông)
-# -> xe rời làn chờ (= qua vạch) vào vùng ra nào (vượt đèn đỏ) -> biển số -> vẽ khung + HUD -> ghép sidebar.
+# Mỗi khung hình: chuẩn hoá 1280x720 + tăng nét -> mô hình phương tiện (+ ByteTrack) và màu đèn đọc trong các ROI
+# đèn (utils/traffic_violation.py, LightReader) -> xe rời làn chờ (= qua vạch) vào vùng ra nào (vượt đèn đỏ) -> biển số (mô hình biển
+# số + OCR) -> vẽ vùng, viền ROI đèn, khung xe + HUD -> ghép sidebar.
 # Giải mã + chuẩn hoá khung chạy ở luồng nền (FramePrefetcher), song song với mô hình AI ở luồng chính.
-# Các vùng (làn chờ, rẽ trái / đi thẳng / rẽ phải) vẽ cho từng video ở trang Phân tích video.
+# Các vùng (làn chờ, rẽ trái / đi thẳng / rẽ phải, ROI đèn) vẽ cho từng địa điểm ở trang Phân tích video.
 import queue
 import threading
 from dataclasses import dataclass, field
 
 import cv2
 
-from models.weights import (
-    LICENSE_PLATE_WEIGHTS, OCR_WEIGHTS, TRAFFIC_LIGHT_WEIGHTS, VEHICLE_WEIGHTS,
-)
-from utils.draw_detections import draw_detections
+from models.weights import LICENSE_PLATE_WEIGHTS, OCR_WEIGHTS, VEHICLE_WEIGHTS
 from utils.frame_enhance import enhance_frame
-from utils.traffic_violation import parse_traffic_lights
 
 # Mô hình phát hiện chạy trên mỗi khung hình: key -> (tên hiển thị, đường dẫn file weights, module)
 # Đường dẫn lấy từ models/weights.py — đúng file mà các module models/*.py thực sự nạp.
 MODEL_INFO = {
     "Vehicle": ("Vehicle Detector + ByteTrack", VEHICLE_WEIGHTS, "models.vehicle"),
-    "Traffic Light": ("Traffic Light Detector", TRAFFIC_LIGHT_WEIGHTS, "models.traffic_light"),
     "License Plate": ("License Plate Detector", LICENSE_PLATE_WEIGHTS, "models.license_plate"),
 }
 # OCR biển số (fast-plate-ocr): chạy trên ảnh cắt biển số (không có thống kê theo khung hình)
@@ -40,11 +36,6 @@ SIDEBAR_WIDTH = 416            # 1280 + 416 = 1696 chia hết cho 16 -> nén vid
 # Video nhiều khung/giây (VD 50 / 60 fps) chỉ xử lý 1 trong mỗi `stride` khung -> còn ~25 khung/giây như camera giao
 # thông thường. Các ngưỡng của luật vượt đèn tính theo GIÂY nên không đổi; video kết quả cũng ~25 khung/giây.
 TARGET_PROCESS_FPS = 25
-# Mô hình đèn giao thông được BỎ QUA ở khung kế tiếp khi kết quả vừa chạy trùng khớp trạng thái đèn ổn định (không
-# có dấu hiệu đổi màu): khung bỏ qua dùng trạng thái ổn định gần nhất, video vẽ khung đèn của lần chạy trước. Đang đổi
-# màu / đèn tắt / bị che -> chạy mọi khung. Không bỏ cố định 1 trong 2 khung: lúc đổi màu mũi tên đỏ có khi chỉ hiện
-# mờ 3 khung liền rồi tắt (1phut.mov 8,5 s) -> lấy mẫu cách khung chỉ thấy 1 lần, xác nhận đỏ chậm 0,9 s. Phát lại
-# 1phut.mov / 30giay.mov: chạy ~2/3 số khung, mốc đổi đèn lệch tối đa 1 khung, kết luận vi phạm không đổi.
 # Số khung giải mã sẵn chờ luồng chính (mỗi khung ~28 MB với video 4K: khung gốc + khung 720p) -> giữ ít cho đỡ RAM.
 PREFETCH_DEPTH = 3
 
@@ -168,18 +159,17 @@ class TrafficPipeline:
         video_fps: số khung/giây của video. Pipeline xử lý 1 trong mỗi `stride` khung (frame_stride) nên chạy ở
         self.fps = video_fps / stride; process() nhận số thứ tự khung ĐÃ XỬ LÝ (1, 2, 3...), video_frame() đổi ngược
         về số thứ tự khung trong video.
-        zones: các vùng của địa điểm, tọa độ tỉ lệ 0..1 — {'bottom': [[x, y], ...], 'left': ..., 'straight': ..., 'right': ...}.
+        zones: các vùng của địa điểm, tọa độ tỉ lệ 0..1 — {'bottom': [[x, y], ...], 'left': ..., 'straight': ...,
+        'right': ..., 'lights': [{'points': [[x, y], ...], 'kind': 'round' | 'arrow', 'controls': ['left', ...]}]}.
         """
         # Nạp mô hình khi tạo pipeline (không làm chậm lúc khởi động server)
-        from models.traffic_light import detect_traffic_light
         from models.license_plate import detect_license_plate
         from models.vehicle import track_vehicles
         from utils.plate_reader import PlateReader
-        from utils.traffic_violation import TrafficViolationTracker
+        from utils.traffic_violation import LightReader, TrafficViolationTracker
         from utils.violation_sidebar import ViolationSidebar
 
         self._detect = {
-            "Traffic Light": detect_traffic_light,
             "License Plate": detect_license_plate,
             "Vehicle": track_vehicles,
         }
@@ -188,13 +178,14 @@ class TrafficPipeline:
         self.width, self.height = PROCESS_SIZE
         self.plates = PlateReader(fps)                           # biển số bình chọn của từng xe
         self.sidebar = ViolationSidebar(self.plates, sidebar_width=SIDEBAR_WIDTH, height=self.height, fps=fps)
-        # Vượt đèn đỏ: hướng đi = vùng ra xe đi vào; qua vạch khi đỏ rồi đứng yên 5 s = dừng sai vạch
+        # Vượt đèn đỏ: hướng đi = vùng ra xe đi vào; qua vạch khi đỏ rồi đứng yên 5 s = dừng sai vạch.
+        # Báo lỗi ngay nếu thiếu vùng / vùng ra chưa được gán đèn.
         self.tracker = TrafficViolationTracker(fps=fps, zones=zones, frame_size=PROCESS_SIZE, observe_seconds=5.0)
+        # Màu đèn: đọc điểm ảnh trong các ROI đèn (cùng thứ tự zones['lights'] mà tracker dùng)
+        self.light_reader = LightReader([lt["points"] for lt in zones.get("lights") or []])
         self.stats = {k: {"detections": 0, "conf_sum": 0.0} for k in MODEL_INFO}
         self.seen_track_ids: set[int] = set()                    # mọi ID xe ByteTrack đã gán -> "phương tiện đã quét"
         self._forget_every = max(1, int(round(fps)))             # mỗi giây dọn xe đã rời khung hình lâu
-        self._light = None                                       # kết quả mô hình đèn lần chạy gần nhất (để vẽ)
-        self._light_steady = False                               # True -> khung kế tiếp bỏ qua mô hình đèn
         reset_vehicle_tracker()
 
     @property
@@ -214,28 +205,21 @@ class TrafficPipeline:
         return enhance_frame(frame, sharpen_amount=0.30, contrast_clip=1.4)
 
     def process(self, raw_frame, frame_idx: int, frame=None) -> FrameResult:
-        """raw_frame: khung gốc (có thể 4K) -> cắt biển số cho nét. frame: khung đã prepare() (FramePrefetcher chuẩn bị
-        sẵn ở luồng nền); None -> chuẩn bị tại đây."""
+        """raw_frame: khung gốc (có thể 4K) -> đọc màu đèn, cắt biển số cho nét. frame: khung đã prepare()
+        (FramePrefetcher chuẩn bị sẵn ở luồng nền); None -> chuẩn bị tại đây."""
         orig_frame = raw_frame
         if frame is None:
             frame = self.prepare(raw_frame)
 
-        # Phương tiện (+ theo dõi ID) mọi khung; đèn giao thông trừ khung được bỏ qua (xem _light_steady) -> luật vượt đèn
+        # Phương tiện (+ theo dõi ID) và màu đèn trong các ROI đèn (trên khung gốc: đèn ở xa chỉ vài điểm ảnh
+        # trên khung 720p, và chưa qua tăng nét / tăng tương phản) -> luật vượt đèn
         vehicle = self._run("Vehicle", frame)
-        if self._light is None or not self._light_steady:
-            light = self._light = self._run("Traffic Light", frame)
-            light_boxes = light.boxes
-        else:
-            light, light_boxes = self._light, None               # None: khung này không chạy mô hình đèn
         if vehicle.boxes is not None and vehicle.boxes.id is not None:
             self.seen_track_ids.update(int(i) for i in vehicle.boxes.id.tolist())
         self.tracker.update(
             frame_idx=frame_idx, vehicle_boxes=vehicle.boxes, vehicle_names=vehicle.names,
-            traffic_light_boxes=light_boxes, light_names=light.names,
+            light_colors=self.light_reader.read(orig_frame),
         )
-        # Kết quả vừa chạy trùng khớp trạng thái đèn ổn định -> bỏ qua mô hình đèn ở khung sau (tối đa 1 khung liền)
-        self._light_steady = light_boxes is not None and \
-            parse_traffic_lights(light_boxes, light.names) == self.tracker.lights
 
         # Biển số: xe ở làn chờ / có thể / đã vi phạm, CHƯA chốt biển, tới phiên đọc ở khung này.
         # Không có xe nào -> bỏ qua cả mô hình dò biển trên khung.
@@ -253,9 +237,8 @@ class TrafficPipeline:
             self.plates.forget(self.tracker.forget_stale(frame_idx), keep=self.sidebar.recorded_violation_ids)
         evidence_frame = frame.copy() if new_items else None     # ảnh bằng chứng: trước khi vẽ HUD / khung
 
-        # Vẽ: các vùng (màu theo đèn), khung xe + HUD -> khung đèn giao thông
+        # Vẽ: các vùng (màu theo đèn), viền ROI đèn (màu đèn đang sáng), khung xe + HUD
         frame = self.tracker.draw_visuals(frame, frame_idx)
-        frame = draw_detections(frame, light)
         canvas = self.sidebar.render(frame, frame_idx, scanned=len(self.seen_track_ids))
         return FrameResult(canvas=canvas, new_violations=new_items, evidence_frame=evidence_frame)
 
