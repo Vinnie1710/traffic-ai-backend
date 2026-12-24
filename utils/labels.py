@@ -4,7 +4,8 @@
 import unicodedata
 from typing import Optional
 
-# Danh mục loại vi phạm: mã -> (tên, mô tả). database/lookups.py seed bảng violation_types từ đây.
+# Danh mục loại vi phạm: mã -> (tên, mô tả). database/seed_data.py nạp bảng violation_types từ đây;
+# thuật toán (utils/traffic_violation.py, _mark_violation) gắn mã này cho từng xe vi phạm.
 VIOLATION_TYPES = {
     "RED_LIGHT": ("Vượt đèn đỏ", "Đi thẳng / rẽ trái / rẽ phải khi đèn đỏ"),
     "STOP_LINE": ("Không dừng đúng vạch khi đèn đỏ", "Vượt qua vạch dừng và dừng lại trong giao lộ khi đèn đỏ"),
@@ -17,17 +18,6 @@ def fold_text(text: Optional[str]) -> str:
     text = unicodedata.normalize("NFD", text)
     return "".join(c for c in text if unicodedata.category(c) != "Mn").lower()
 
-
-def classify_reason(reason: Optional[str]) -> str:
-    """
-    Mô tả vi phạm (chuỗi tự do từ thuật toán) -> mã loại vi phạm.
-    VD: 'Vi pham: Di thang khi den do' -> RED_LIGHT
-        'Vi pham: Qua stopline va dung yen qua 5.0s khi den do' -> STOP_LINE
-    """
-    t = fold_text(reason)
-    if "dung yen" in t or "stopline" in t or "vach" in t:
-        return "STOP_LINE"
-    return "RED_LIGHT"
 
 
 # (từ khoá trong tên lớp YOLO / dữ liệu cũ đã bỏ dấu, nhãn hiển thị) — xét theo thứ tự.

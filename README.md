@@ -68,6 +68,26 @@ utils/labels.py      Nhãn loại xe / loại vi phạm dùng chung
 training/            Notebook Kaggle huấn luyện thêm OCR biển số trên biển Việt Nam (finetune_ocr_bien_so_vn.ipynb)
 ```
 
+### Đọc code bắt đầu từ đâu: đường đi của 1 video
+
+Đọc các file theo đúng thứ tự dữ liệu đi qua:
+
+1. **`api/analyze.py` → `start_analysis`**: nhận video tải lên + địa điểm (phải đã vẽ vùng), lưu file, tạo 1 dòng
+   `analysis_tasks` trạng thái `pending`, đưa vào hàng đợi chạy nền.
+2. **`api/analysis_runner.py` → `_execute`**: mở video, tạo `TrafficPipeline`, duyệt từng khung hình; vi phạm mới →
+   lưu ảnh bằng chứng + 1 dòng `violations`; xong → ghi video kết quả, đánh dấu `completed`.
+3. **`utils/pipeline.py` → `TrafficPipeline.process`**: việc làm trên **1 khung hình**, theo thứ tự:
+   1. mô hình phương tiện + ByteTrack (`models/vehicle.py`) → khung và ID từng xe;
+   2. đọc màu đèn trong các ROI đèn (`LightReader`) → luật vượt đèn (`TrafficViolationTracker.update`);
+   3. đọc biển số các xe có thể vi phạm (`PlateReader`, dùng `models/license_plate.py` + `models/ocr.py`);
+   4. ghi hồ sơ xe vừa bị kết luận vi phạm (`ViolationSidebar.check_violations`);
+   5. vẽ vùng, khung xe, thanh bên → khung hình của video kết quả.
+4. **`utils/traffic_violation.py`**: trái tim của hệ thống. Mỗi xe đi qua các trạng thái
+   `APPROACHING` (trong làn chờ) → `OBSERVING` (đã qua vạch, chờ xem đi hướng nào) →
+   `VIOLATION` / `LEGITIMATE` / `LEGAL_PASS`. Sơ đồ ở đầu file, chi tiết ở `utils/traffic_violation.md`.
+5. Các trang web chỉ **đọc lại** kết quả trong CSDL: `api/violations.py` (danh sách, duyệt, xuất báo cáo),
+   `api/statistics.py`, `api/locations.py` (địa điểm + vẽ vùng).
+
 ### Quy tắc vượt đèn đỏ
 
 Mỗi địa điểm phải **vẽ vùng giám sát** trên một khung hình của camera ở trang *Địa điểm → Vẽ vùng* trước khi phân

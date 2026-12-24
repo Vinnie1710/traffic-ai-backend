@@ -94,13 +94,13 @@ class LoginRateLimiter:
     WINDOW = datetime.timedelta(minutes=15)
     LOCKOUT = datetime.timedelta(minutes=15)
 
-    def _limit(self, key: str) -> int:
-        return self.MAX_FAILURES_IP if key.startswith("ip:") else self.MAX_FAILURES
-
     def __init__(self):
         self._failures: dict[str, list[datetime.datetime]] = {}
         self._locked_until: dict[str, datetime.datetime] = {}
         self._lock = threading.Lock()
+
+    def _limit(self, key: str) -> int:
+        return self.MAX_FAILURES_IP if key.startswith("ip:") else self.MAX_FAILURES
 
     @staticmethod
     def keys(email: str, request: Request) -> list[str]:

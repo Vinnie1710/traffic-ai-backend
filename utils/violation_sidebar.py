@@ -11,26 +11,9 @@ import numpy as np
 from utils.draw_style import C_BG, C_CARD, C_LINE, C_RAISED, C_SIGNAL, C_T1, C_T2, C_T3, dot, rounded_rect
 from utils.labels import vehicle_label
 from utils.text_render import TextLayer
+from utils.traffic_violation import VehicleStatus
 
 # ─────────────────────────── NỘI DUNG HIỂN THỊ ───────────────────────────
-_REASON_VI = [
-    ("Di thang khi den do", "Đi thẳng khi đèn đỏ"),
-    ("Re trai khi den do", "Rẽ trái khi đèn đỏ"),
-    ("Re phai khi den do", "Rẽ phải khi đèn đỏ"),
-    ("Qua stopline va dung", "Qua vạch dừng khi đèn đỏ"),
-    ("Vuot den do", "Vượt đèn đỏ"),
-]
-
-
-def _reason_vi(reason):
-    """Lý do vi phạm (chuỗi không dấu từ thuật toán) -> câu tiếng Việt có dấu để hiển thị."""
-    r = (reason or "").strip()
-    for key, vi in _REASON_VI:
-        if key.lower() in r.lower():
-            return vi
-    return r.replace("Vi pham: ", "") or "Vi phạm"
-
-
 def _vehicle_vi(cls_name):
     """Tên loại xe trên thanh bên — cùng bảng nhãn với database / báo cáo (utils/labels.py)."""
     return vehicle_label(cls_name) or "Xe"
@@ -116,6 +99,9 @@ class ViolationSidebar:
         # Xe đã qua vạch, chưa kết luận: (khung, ảnh 720p sạch) lần CUỐI còn thấy xe. Các xe thấy ở cùng khung dùng
         # chung 1 ảnh; bỏ khi xe đã kết luận / mất dấu hẳn -> chỉ giữ vài ảnh.
         self._last_view = {}
+        # Thanh bên đã vẽ + "chữ ký" nội dung của nó (_panel_key): nội dung không đổi thì dùng lại, khỏi vẽ chữ lại
+        self._panel = None
+        self._panel_key_last = None
 
     # ─────────────────────── HỒ SƠ VI PHẠM ───────────────────────
 
@@ -144,25 +130,26 @@ class ViolationSidebar:
         vehicles = violation_tracker.vehicles
         for track_id, v_info in vehicles.items():
             status, seen_now = v_info.get("status"), v_info.get("last_frame") == frame_idx
-            if status == "OBSERVING" and seen_now:
+            if status == VehicleStatus.OBSERVING and seen_now:
                 if snapshot is None:
                     snapshot = (frame_idx, frame.copy())       # sau bước này khung còn bị vẽ đè vùng / HUD
                 self._last_view[track_id] = snapshot
-            elif status == "VIOLATION" and track_id not in self.recorded_violation_ids:
-                cls_name, reason, bbox = v_info.get("class_name", "xe"), v_info.get("reason", "Vuot den do"), v_info.get("bbox")
+            elif status == VehicleStatus.VIOLATION and track_id not in self.recorded_violation_ids:
+                cls_name, bbox = v_info.get("class_name", "xe"), v_info.get("bbox")
+                vtype, reason = v_info["violation_type"], v_info["reason"]
                 view = None if seen_now else self._last_view.get(track_id)
                 if view is None:
-                    self.record_violation(track_id, cls_name, reason, bbox, frame, frame_idx, orig_frame=orig_frame,
+                    self.record_violation(track_id, cls_name, vtype, reason, bbox, frame, frame_idx, orig_frame=orig_frame,
                                           subject_crop=make_vehicle_crop(frame, bbox, orig_frame=orig_frame))
                 else:
                     seen_idx, seen_frame = view
-                    self.record_violation(track_id, cls_name, reason, bbox, seen_frame, seen_idx,
+                    self.record_violation(track_id, cls_name, vtype, reason, bbox, seen_frame, seen_idx,
                                           subject_crop=make_vehicle_crop(seen_frame, bbox), evidence_frame=seen_frame)
         for track_id in [t for t, _ in self._last_view.items()
-                         if (v := vehicles.get(t)) is None or v.get("status") != "OBSERVING" or v.get("lost")]:
+                         if (v := vehicles.get(t)) is None or v.get("status") != VehicleStatus.OBSERVING or v.get("lost")]:
             del self._last_view[track_id]
 
-    def record_violation(self, track_id, cls_name, reason, v_bbox, frame, frame_idx, orig_frame=None,
+    def record_violation(self, track_id, cls_name, violation_type, reason, v_bbox, frame, frame_idx, orig_frame=None,
                          subject_crop=None, evidence_frame=None):
         """
         Ghi 1 vi phạm (lấy biển số tốt nhất đã bình chọn, nếu chưa có thì dò lại trên xe) vào sidebar.
@@ -184,7 +171,7 @@ class ViolationSidebar:
         else:
             clean_text = plate_text.strip().upper()
 
-        time_sec = frame_idx / self.fps
+        time_sec = (frame_idx - 1) / self.fps          # khung xử lý thứ 1 = giây 0
         minutes = int(time_sec // 60)
         seconds = time_sec % 60
         time_str = f"{minutes:02d}:{seconds:04.1f}s"
@@ -196,7 +183,8 @@ class ViolationSidebar:
             "plate_text": clean_text,
             "time_str": time_str,
             "frame_idx": frame_idx,
-            "reason": reason,
+            "violation_type": violation_type,    # mã loại vi phạm: 'RED_LIGHT' | 'STOP_LINE'
+            "reason": reason,                    # câu mô tả có dấu, VD 'Rẽ trái khi đèn đỏ'
             "highlight_bbox": v_bbox,
             "subject_crop": subject_crop,
             "evidence_frame": evidence_frame,
@@ -206,30 +194,41 @@ class ViolationSidebar:
     # ─────────────────────────── RENDER ───────────────────────────────
 
     def render(self, frame, frame_idx, scanned=0):
-        """Khung hình + thanh bên. scanned: số xe đã quét (mọi ID xe đã theo dõi, như vehicles_scanned trong DB)."""
+        """Khung hình + thanh bên. scanned: số xe đã quét (mọi ID xe đã theo dõi, như vehicles_scanned trong DB).
+        Thanh bên chỉ vẽ lại khi nội dung đổi (_panel_key): vẽ chữ khá chậm, mà phần lớn các khung thanh bên y hệt
+        khung trước."""
         h, w = frame.shape[:2]
-        sb_w = self.sidebar_width
-        total_w = w + sb_w
-
-        canvas = np.zeros((h, total_w, 3), dtype=np.uint8)
+        key = self._panel_key(h, frame_idx, scanned)
+        panel = self._panel
+        if panel is None or key != self._panel_key_last:
+            panel = self._panel = self._render_panel(h, frame_idx, scanned)
+            self._panel_key_last = key
+        canvas = np.empty((h, w + self.sidebar_width, 3), dtype=np.uint8)
         canvas[:, :w] = frame
+        canvas[:, w:] = panel
+        return canvas
 
-        sx = w          # X bắt đầu thanh bên
-        ex = total_w    # X kết thúc thanh bên
+    def _panel_key(self, h, frame_idx, scanned):
+        """Mọi thứ thanh bên hiển thị: số xe đã quét, các hồ sơ vi phạm (biển số / ảnh biển được cập nhật theo bình
+        chọn -> so theo đối tượng ảnh), vị trí cuộn của nhật ký (đổi mỗi 90 khung, xem _render_log_panel)."""
+        items = tuple((v["track_id"], v.get("plate_text"), id(v.get("plate_crop")), id(v.get("subject_crop")))
+                      for v in self.violations_history)
+        return h, scanned, items, frame_idx // 90 if items else 0
 
-        # Nền phẳng + 1 đường kẻ mảnh ngăn cách với video
-        canvas[:, sx:ex] = C_BG
-        cv2.line(canvas, (sx, 0), (sx, h), C_LINE, 1)
+    def _render_panel(self, h, frame_idx, scanned):
+        """Vẽ riêng thanh bên (cao h, rộng sidebar_width), toạ độ tính từ mép trái thanh bên."""
+        sb_w = self.sidebar_width
+        panel = np.empty((h, sb_w, 3), dtype=np.uint8)
+        panel[:] = C_BG                                   # nền phẳng + 1 đường kẻ mảnh ngăn cách với video
+        cv2.line(panel, (0, 0), (0, h), C_LINE, 1)
 
         self._text = TextLayer()
         num_violations = len(self.violations_history)
-
-        self._render_header(canvas, sx, ex, num_violations, scanned)
-        cards_bottom_y = self._render_cards(canvas, sx, ex, num_violations, h, frame_idx)
-        self._render_log_panel(canvas, sx, ex, num_violations, cards_bottom_y, h, frame_idx)
-
-        self._text.flush(canvas, sx, ex)
-        return canvas
+        self._render_header(panel, 0, sb_w, num_violations, scanned)
+        cards_bottom_y = self._render_cards(panel, 0, sb_w, num_violations, h)
+        self._render_log_panel(panel, 0, sb_w, cards_bottom_y, h, frame_idx)
+        self._text.flush(panel, 0, sb_w)
+        return panel
 
     # ─────────────────── ĐẦU THANH BÊN ───────────────────
 
@@ -259,7 +258,7 @@ class ViolationSidebar:
 
     CARD_SLOTS = 2   # số ô vi phạm cố định trên thanh bên
 
-    def _render_cards(self, canvas, sx, ex, num_violations, h, frame_idx):
+    def _render_cards(self, canvas, sx, ex, num_violations, h):
         """
         Khu vực thẻ vi phạm, chiều cao cố định -> nhật ký bên dưới không xê dịch: luôn đúng CARD_SLOTS (2) ô,
         chỉ xe VI PHẠM (ảnh biển số crop + ảnh cận cảnh + lỗi), mới nhất ở trên; có vi phạm mới thì thẻ cũ nhất bị
@@ -335,7 +334,7 @@ class ViolationSidebar:
         # Dòng 1: chấm đỏ + lỗi vi phạm (cả chiều rộng cột)
         time_txt = (item.get("time_str") or "").rstrip("s")
         dot(canvas, col_x + 3, top + 8, C_SIGNAL)
-        T.add(col_x + 12, top + 12, T.fit(_reason_vi(item.get("reason")), col_w - 12, 13, "sans-medium"),
+        T.add(col_x + 12, top + 12, T.fit(item.get("reason") or "Vi phạm", col_w - 12, 13, "sans-medium"),
               C_T1, 13, "sans-medium")
 
         # Dòng 2: biển số
@@ -350,7 +349,7 @@ class ViolationSidebar:
 
     # ─────────────────── NHẬT KÝ VI PHẠM ───────────────────
 
-    def _render_log_panel(self, canvas, sx, ex, num_vio, top_y, h, frame_idx):
+    def _render_log_panel(self, canvas, sx, ex, top_y, h, frame_idx):
         """
         Bảng tất cả biển số vi phạm, mới nhất ở trên.
         Số hàng tự tính theo chỗ còn lại; danh sách dài hơn thì tự cuộn chậm theo thời gian.

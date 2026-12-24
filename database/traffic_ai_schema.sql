@@ -65,7 +65,7 @@ CREATE TABLE [dbo].[locations] (
     [address]    NVARCHAR(255) NULL,
     [latitude]   FLOAT NULL,
     [longitude]  FLOAT NULL,
-    [zones]      NVARCHAR(MAX) NULL,                -- làn chờ + vùng ra trái / thẳng / phải (JSON, tọa độ 0..1)
+    [zones]      NVARCHAR(MAX) NULL,                -- làn chờ + vùng ra trái / thẳng / phải + ROI đèn (JSON, tọa độ 0..1)
     [created_at] DATETIME2 NOT NULL CONSTRAINT [DF_locations_created_at] DEFAULT SYSDATETIME()
 );
 GO

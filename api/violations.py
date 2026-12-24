@@ -1,6 +1,8 @@
 # api/violations.py
+# Hồ sơ vi phạm: danh sách có lọc + phân trang, chi tiết, duyệt / từ chối, sửa thông tin, xoá, xuất Excel / PDF.
 import datetime
-from typing import Optional, List
+from typing import List, Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload

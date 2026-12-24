@@ -26,7 +26,7 @@ def _ai_device() -> dict:
     with _device_lock:
         if _device_cache is None:
             try:
-                from models.yolo_types import DEVICE, DEVICE_NAME, HALF
+                from models.runtime import DEVICE, DEVICE_NAME, HALF
                 _device_cache = {"name": DEVICE_NAME, "type": "cpu" if DEVICE == "cpu" else "gpu", "fp16": bool(HALF)}
             except Exception as exc:   # thiếu torch / lỗi driver: vẫn trả trạng thái, không làm hỏng API
                 _device_cache = {"name": "Không xác định", "type": "unknown", "fp16": False, "error": str(exc)[:200]}
@@ -37,10 +37,10 @@ def _model_files() -> list[dict]:
     """Các file trọng số mà pipeline thực sự nạp (phương tiện, biển số, OCR biển số)."""
     from models.weights import weight_label
     from utils.pipeline import MODEL_INFO, OCR_INFO
-    entries = list(MODEL_INFO.items()) + [("OCR", OCR_INFO)]
+    entries = {**MODEL_INFO, "OCR": OCR_INFO}
     return [
-        {"key": key, "name": name, "weight": weight_label(path), "available": os.path.isfile(path)}
-        for key, (name, path, _module) in entries
+        {"key": key, "name": info.name, "weight": weight_label(info.weights), "available": os.path.isfile(info.weights)}
+        for key, info in entries.items()
     ]
 
 

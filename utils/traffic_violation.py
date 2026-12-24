@@ -1,32 +1,25 @@
 # utils/traffic_violation.py
-# Phát hiện xe vượt đèn đỏ bằng các VÙNG vẽ sẵn cho từng địa điểm (trang Địa điểm -> Vẽ vùng):
-#   - bottom: làn chờ, MÉP TRÊN = VẠCH DỪNG — chỉ xe xuất hiện ở đây mới được theo dõi
-#   - straight: phần giao lộ phía trước làn chờ mà xe đi qua
-#   - left / right: lối ra rẽ trái / rẽ phải ở hai bên
-# Không dùng AI phát hiện vạch dừng: "qua vạch" = RỜI KHỎI vùng làn chờ.
+# Luật vượt đèn đỏ dựa trên các VÙNG vẽ sẵn cho từng địa điểm. Giải thích đầy đủ + số liệu: traffic_violation.md
+#   - bottom: làn chờ, MÉP TRÊN = VẠCH DỪNG; chỉ xe xuất hiện ở đây mới được theo dõi
+#   - straight: phần giao lộ ngay sau làn chờ
+#   - left / right: lối ra rẽ trái / rẽ phải
+#   - lights: ROI đèn tín hiệu; màu đọc từ điểm ảnh trong ROI (LightReader), không dùng mô hình nhận diện đèn
+# "Qua vạch" = RỜI KHỎI làn chờ (không dùng AI phát hiện vạch dừng).
 #
-#   APPROACHING  xe trong làn chờ (vùng bottom)
-#        │       ra ngoài làn chờ CROSS_CONFIRM_FRAMES khung liên tiếp -> đã qua vạch, GHI LẠI ĐÈN lúc qua vạch
+#   APPROACHING  xe trong làn chờ
+#        │       ra ngoài làn chờ CROSS_CONFIRM_FRAMES khung liên tiếp -> đã qua vạch, ghi lại đèn LÚC QUA VẠCH
 #        ▼
 #   OBSERVING    xác định hướng đi, VÙNG RẼ ĐƯỢC ƯU TIÊN:
-#        │       - vào vùng rẽ trái / rẽ phải (kể cả sau khi đã đi qua vùng đi thẳng) -> rẽ
-#        │       - đi hết qua vùng đi thẳng (ra khỏi vùng, không vào vùng rẽ) -> đi thẳng
-#        │       - mất dấu trong vùng đi thẳng khi đã ra khỏi làn chờ >= 1,5 THÂN XE -> đi thẳng
-#        │       - đã ra NGANG khỏi vùng đi thẳng rồi mất dấu sát đúng MỘT vùng rẽ (cột cầu che, xe rẽ khuất) -> rẽ
-#        │       - mất dấu sát làn chờ (đám đông chen nhau) -> chưa biết hướng: chỉ phạt khi đèn cấm MỌI hướng
+#        │       - vào vùng rẽ trái / rẽ phải -> rẽ
+#        │       - đi hết vùng đi thẳng mà không vào vùng rẽ -> đi thẳng
+#        │       - mất dấu giữa chừng -> đoán theo vị trí cuối (_mark_lost); không chắc thì chỉ phạt khi đèn cấm MỌI hướng
 #        ▼
-#   VIOLATION / LEGITIMATE (rẽ hợp lệ) / LEGAL_PASS (đi thẳng hợp lệ) — so hướng đi với đèn lúc qua vạch
+#   VIOLATION / LEGITIMATE (rẽ hợp lệ) / LEGAL_PASS (đi thẳng hợp lệ): so hướng đi với đèn lúc qua vạch
 #
 #   IGNORED      xe chưa từng vào làn chờ (hướng khác, vỉa hè, làn ngược chiều) -> không xét
 #
-# Không nối lại ID khi ByteTrack đổi ID xe bị che: thử trên 1phut.mov / 30giay.mov không đổi kết luận nào mà còn
-# nối nhầm sang xe khác (hồ sơ vi phạm mang biển số / ảnh của người khác). Xe mất dấu xử lý ở _mark_lost.
-#
-# Dùng đèn LÚC QUA VẠCH chứ không phải đèn hiện tại: xe vào giao lộ khi đèn xanh / vàng rồi đèn mới chuyển đỏ
-# là hợp lệ. Xe qua vạch khi đèn đỏ rồi đứng yên trong giao lộ quá observe_seconds: vi phạm dừng sai vạch.
-#
-# ĐÈN TÍN HIỆU: không dùng mô hình nhận diện đèn. Người dùng vẽ ROI ôm sát từng cột / bóng đèn (zones['lights']), mỗi
-# ROI có loại (đèn tròn / mũi tên) và các vùng ra nó điều khiển; màu đọc từ điểm ảnh trong ROI (LightReader).
+# Lỗi "không dừng đúng vạch": qua vạch (hoặc đầu xe đè lên vạch) khi đèn đỏ rồi đứng yên quá observe_seconds.
+# Dùng đèn LÚC QUA VẠCH, không phải đèn hiện tại: xe vào giao lộ khi đèn xanh rồi đèn mới chuyển đỏ là hợp lệ.
 import math
 from collections import deque
 
@@ -37,12 +30,10 @@ import numpy as np
 LIGHT_CONFIRM_SEC = 0.5      # 1 màu phải thấy >= LIGHT_CONFIRM_HITS lần trong 0.5 s mới tính (chống nhầm thoáng qua)
 LIGHT_CONFIRM_HITS = 3
 LIGHT_HOLD_SEC = 5.0         # bóng đèn tạm không thấy (LED nháy, bị che) vẫn coi là sáng thêm 5 s
-# Điểm ảnh của bóng đèn ĐANG SÁNG (thang OpenCV HSV): sáng >= 170 và đậm màu >= 80. 1phut.mov (Hà Đông), 20 s đầu,
-# 5 cột đèn: mốc đổi màu lệch <= 0,1 s so với mô hình YOLO cũ; chặt hơn (sáng >= 230) bỏ sót đèn đỏ nhấp nháy, lỏng
-# hơn dễ lẫn tán cây / biển báo phía sau. Frontend (zone-editor/light-color.ts) dùng ĐÚNG các ngưỡng này để tô viền
-# ROI lúc vẽ: đổi một bên phải đổi bên kia.
-LIGHT_MIN_V = 170
-LIGHT_MIN_S = 80
+# Điểm ảnh của bóng đèn ĐANG SÁNG (thang HSV của OpenCV). Frontend (zone-editor/light-color.ts) dùng ĐÚNG các ngưỡng
+# này để tô viền ROI lúc vẽ: đổi một bên phải đổi bên kia.
+LIGHT_MIN_V = 170            # độ sáng tối thiểu
+LIGHT_MIN_S = 80             # độ đậm màu tối thiểu
 LIGHT_MIN_AREA = 0.03        # màu thắng phải chiếm >= 3% diện tích ROI, ít hơn = đèn tắt / không đọc được
 # Sắc độ OpenCV 0..179: đỏ quanh 0 (gồm 165..179), vàng (đèn LED vàng lên hình ngả cam), xanh (LED xanh ngả xanh ngọc)
 LIGHT_HUE_BANDS = {"red": ((0, 8), (165, 179)), "yellow": ((9, 32),), "green": ((40, 100),)}
@@ -51,14 +42,14 @@ LINE_BAND_PX = 6             # tâm đáy xe phải ra ngoài làn chờ quá 6 
 CROSS_CONFIRM_FRAMES = 3     # số khung liên tiếp ở ngoài làn chờ để xác nhận đã qua vạch
 STILL_PX = 15                # sau observe_seconds mà đi chưa tới 15 px = đứng yên trong giao lộ
 LEAVE_CONFIRM_SEC = 0.5      # ra khỏi vùng đi thẳng liên tục 0.5 s (không vào vùng rẽ) mới chốt "đi thẳng"
-# Chốt "đi thẳng" khi xe ra khỏi / mất dấu trong vùng đi thẳng phải cách làn chờ ít nhất 1,5 thân xe (chiều cao khung
-# xe -> tự co giãn theo khoảng cách tới camera). Trên 4 video mẫu: xe đi thẳng thật mất dấu sau >= 1,63 thân xe,
-# xe đang rẽ bị mất dấu giữa giao lộ chỉ 1,16–1,29 thân xe.
+# Chỉ chốt "đi thẳng" khi xe đã ra khỏi làn chờ ít nhất 1,5 THÂN XE (chiều cao khung xe, tự co giãn theo khoảng cách
+# tới camera): xe đang rẽ mà bị mất dấu giữa giao lộ thường chưa đi xa tới vậy.
 STRAIGHT_MIN_LENGTHS = 1.5
-# Xe đã ra ngang khỏi vùng đi thẳng (>= CROSS_CONFIRM_FRAMES khung liên tiếp) rồi mất dấu khi cách đúng MỘT vùng rẽ
-# <= 1 thân xe -> rẽ hướng đó. 1phut.mov: xe máy rẽ trái khi mũi tên trái đỏ, ra khỏi vùng Đi thẳng ở cuối dải phân
-# cách, khuất sau cột cầu khi còn cách vùng Rẽ trái 3 px -> trước đây "mất dấu, chưa rõ hướng", không bị phạt.
+# Xe đã ra ngang khỏi vùng đi thẳng rồi mất dấu (VD khuất sau cột) khi cách đúng MỘT vùng rẽ <= 1 thân xe -> rẽ hướng đó.
 TURN_ADJACENT_LENGTHS = 1.0
+# Đầu xe = đáy khung xe dịch lên 1/4 chiều cao khung (camera nhìn từ phía sau nên đáy khung là bánh SAU). Dùng để bắt
+# xe dừng ĐÈ LÊN vạch: bánh sau chưa qua vạch nhưng thân xe đã lố qua.
+FRONT_LENGTH_FRAC = 0.25
 LOST_SEC = 1.0               # không thấy xe 1 s -> mất dấu
 FORGET_SEC = 10.0            # không thấy xe 10 s (đã kết luận / mất dấu từ lâu) -> bỏ khỏi bộ nhớ
 
@@ -79,10 +70,8 @@ class VehicleStatus:
 
 
 # ───────────────────────────── Đèn tín hiệu và luật ─────────────────────────────
-# Trạng thái đèn theo HƯỚNG ĐI: {'LEFT' | 'STRAIGHT' | 'RIGHT': 'red' | 'yellow' | 'green' | None (chưa thấy đèn sáng)}.
-# Mỗi vùng ra lấy màu từ các ROI đèn được gán cho nó: MŨI TÊN đang sáng thì theo mũi tên, không thì theo ĐÈN TRÒN —
-# giữ đúng luật trước đây (mũi tên xanh -> được rẽ, mũi tên đỏ -> cấm, không có mũi tên -> theo đèn tròn), VD mũi tên
-# rẽ phải chỉ sáng xanh trong pha đỏ, pha xanh thì tắt và hướng rẽ phải theo đèn tròn.
+# Màu đèn theo HƯỚNG ĐI: {'LEFT' | 'STRAIGHT' | 'RIGHT': 'red' | 'yellow' | 'green' | None (chưa thấy đèn sáng)}.
+# Mỗi hướng lấy màu từ các ROI đèn gán cho vùng ra đó: MŨI TÊN đang sáng thì theo mũi tên, không thì theo ĐÈN TRÒN.
 LIGHT_COLORS = ("red", "yellow", "green")
 LIGHT_KINDS = ("arrow", "round")       # thứ tự ưu tiên khi nhiều loại đèn cùng điều khiển 1 vùng ra
 
@@ -107,9 +96,8 @@ def stop_forbidden(states) -> bool:
 
 
 # ───────────────────────────── Đọc màu đèn từ điểm ảnh ─────────────────────────────
-# Thay cho mô hình YOLO nhận diện đèn: đếm điểm ảnh SÁNG + ĐẬM MÀU (bóng LED đang sáng) trong từng ROI đèn theo dải
-# sắc độ đỏ / vàng / xanh, trên khung GỐC độ phân giải cao (đèn ở xa chỉ vài chục điểm ảnh trên khung 720p).
-# Kết quả từng khung được làm mượt ở TrafficViolationTracker._update_lights (LED nhấp nháy theo nguồn điện).
+# Đếm điểm ảnh SÁNG + ĐẬM MÀU trong từng ROI đèn theo dải sắc độ đỏ / vàng / xanh, trên khung GỐC (đèn ở xa chỉ vài
+# chục điểm ảnh trên khung 720p). Kết quả từng khung được làm mượt ở TrafficViolationTracker._update_lights.
 def classify_light(crop: np.ndarray, mask: np.ndarray) -> str | None:
     """Ảnh BGR quanh 1 ROI + mặt nạ (True = trong ROI) -> 'red' | 'yellow' | 'green' | None (tắt / không rõ)."""
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
@@ -154,6 +142,15 @@ def inside(polygon, point) -> bool:
     return cv2.pointPolygonTest(polygon, (float(point[0]), float(point[1])), False) >= 0
 
 
+def stop_line_of(polygon) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Vạch dừng = cạnh TRÊN CÙNG của làn chờ trong các cạnh nằm ngang nhiều hơn nằm dọc (|dx| > |dy|).
+    Không tính các cạnh bên (lề đường, dải phân cách) dù chúng xiên."""
+    pts = [(float(x), float(y)) for x, y in polygon]
+    edges = [(pts[i], pts[(i + 1) % len(pts)]) for i in range(len(pts))]
+    flat = [e for e in edges if abs(e[1][0] - e[0][0]) > abs(e[1][1] - e[0][1])] or edges
+    return min(flat, key=lambda e: e[0][1] + e[1][1])
+
+
 def zones_to_pixels(zones, width, height) -> dict:
     """{'left': [[x, y], ...] (tỉ lệ 0..1)} -> {'left': mảng đa giác pixel}. Bỏ vùng rỗng / ít hơn 3 điểm."""
     out = {}
@@ -177,6 +174,9 @@ class TrafficViolationTracker:
         if bottom is None or not self.exits:
             raise ValueError("Địa điểm chưa vẽ đủ vùng: cần làn chờ và ít nhất một vùng ra")
         self.bottom: np.ndarray = bottom                                # đa giác làn chờ (pixel), luôn có
+        # Vạch dừng (cạnh trên của làn chờ) + phía "đã vượt qua vạch" = phía không chứa tâm làn chờ
+        self.stop_line = stop_line_of(bottom)
+        self._beyond = -1.0 if sum(self._side_of_stop_line(p) for p in bottom) > 0 else 1.0
 
         # ROI đèn: đa giác pixel (để vẽ), loại, các vùng ra điều khiển. Màu do LightReader đọc.
         lights = (zones or {}).get("lights") or []
@@ -203,10 +203,13 @@ class TrafficViolationTracker:
         self._light_hits: list[dict[str, deque]] = [{c: deque() for c in LIGHT_COLORS} for _ in lights]  # khung đọc ra màu
         self._light_seen: list[dict[str, int]] = [{} for _ in lights]   # màu -> khung cuối cùng thấy màu đó ỔN ĐỊNH
 
-        self.violation_count = 0
-        self.legitimate_turn_count = 0
+        self.violation_count = 0          # mọi loại vi phạm (vượt đèn đỏ + không dừng đúng vạch)
         self.legitimate_right_count = 0
         self.legitimate_left_count = 0
+
+    @property
+    def legitimate_turn_count(self) -> int:
+        return self.legitimate_right_count + self.legitimate_left_count
 
     def plate_candidates(self, vehicle_boxes):
         """Khung các xe có thể cần biển số cho hồ sơ vi phạm:
@@ -214,8 +217,7 @@ class TrafficViolationTracker:
         - đã qua vạch khi đèn lúc qua vạch cấm ít nhất một hướng, chưa kết luận (OBSERVING);
         - đã kết luận vi phạm, còn thấy trên khung.
         Xe qua vạch khi mọi hướng đều được đi và xe đã kết luận hợp lệ không bao giờ vi phạm -> không đọc.
-        Chỉ đọc biển sau khi xe qua vạch thì xe đã xa camera, biển nhỏ dễ đọc sai (1phut.mov: '29V1-48985' thành
-        'SC14401'); PlateReader còn thôi đọc xe đã chốt biển (PlateVoteTracker.settled)."""
+        Đọc ngay từ làn chờ vì đợi xe qua vạch thì xe đã xa camera, biển nhỏ dễ đọc sai."""
         out = []
         for box in vehicle_boxes if vehicle_boxes is not None else []:
             v = self.vehicles.get(int(box.id[0])) if box.id is not None else None
@@ -229,7 +231,7 @@ class TrafficViolationTracker:
 
     def _may_violate(self, v) -> bool:
         """Đèn lúc qua vạch cấm một hướng có vùng ra, hoặc thoả điều kiện lỗi dừng sai vạch."""
-        states = v["cross"][2]
+        states = v["cross_lights"]
         return stop_forbidden(states) or not all(direction_allowed(states, ZONE_DIRECTIONS[n]) for n in self.exits)
 
     # ── mỗi khung hình ──
@@ -258,6 +260,8 @@ class TrafficViolationTracker:
                 v.update(status=VehicleStatus.APPROACHING, reason="Tiếp cận vạch dừng")
             if v["status"] == VehicleStatus.APPROACHING:
                 self._check_crossing(v, pos, depth > LINE_BAND_PX, frame_idx, states)
+                if v["status"] == VehicleStatus.APPROACHING:     # bánh sau chưa qua vạch: đầu xe có đè vạch không
+                    self._check_front_over(v, (x1, y1, x2, y2), frame_idx, states)
             elif v["status"] == VehicleStatus.OBSERVING:
                 self._check_exit(v, pos, frame_idx)
 
@@ -277,30 +281,67 @@ class TrafficViolationTracker:
             "status": VehicleStatus.APPROACHING if waiting else VehicleStatus.IGNORED,
             "reason": "Tiếp cận vạch dừng" if waiting else "Ngoài làn chờ (không xét)",
             "out_lane_streak": 0,
-            "cross": None,                   # (khung, vị trí, màu đèn theo hướng đi) lúc qua vạch
+            # Lúc qua vạch (None = chưa qua): khung, vị trí, màu đèn theo hướng đi — luật so hướng đi với đèn LÚC NÀY
+            "cross_frame": None,
+            "cross_pos": None,
+            "cross_lights": None,
             "in_straight": False,            # đã vào vùng đi thẳng (giao lộ) sau khi qua vạch
             "zone": None,                    # vùng ra xe đang đứng ở khung hiện tại (để tô màu khung xe)
             "out_streak": 0,                 # số khung liên tiếp đã ra khỏi vùng đi thẳng
             "direction": None,
+            "violation_type": None,          # mã loại vi phạm khi bị kết luận vi phạm (_mark_violation)
             "lost": False,
+            "front_lights": None,            # màu đèn lúc đầu xe lố qua vạch dừng (bánh sau còn trong làn chờ)
+            "front_still": None,             # (khung, vị trí đầu xe) từ lúc đầu xe đứng yên quá vạch
         }
 
     def _check_crossing(self, v, pos, outside, frame_idx, states):
         """Ra khỏi làn chờ (qua mép trên = vạch dừng) CROSS_CONFIRM_FRAMES khung liên tiếp -> đã qua vạch."""
         if not outside:
-            v["out_lane_streak"], v["cross"] = 0, None
+            v.update(out_lane_streak=0, cross_frame=None, cross_pos=None, cross_lights=None)
             return
-        if v["cross"] is None:                     # khung đầu tiên ra khỏi làn chờ = thời điểm qua vạch
-            v["cross"] = (frame_idx, pos, dict(states))
+        if v["cross_frame"] is None:               # khung đầu tiên ra khỏi làn chờ = thời điểm qua vạch
+            v.update(cross_frame=frame_idx, cross_pos=pos, cross_lights=dict(states))
         v["out_lane_streak"] += 1
         if v["out_lane_streak"] >= CROSS_CONFIRM_FRAMES:
             v["status"] = VehicleStatus.OBSERVING
             v["reason"] = "Đi qua vạch dừng -> chờ vào vùng ra"
 
+    def _side_of_stop_line(self, point) -> float:
+        """Khoảng cách có dấu (px) từ điểm tới đường thẳng chứa vạch dừng."""
+        (ax, ay), (bx, by) = self.stop_line
+        dx, dy = bx - ax, by - ay
+        return (dx * (point[1] - ay) - dy * (point[0] - ax)) / max(math.hypot(dx, dy), 1e-6)
+
+    def _past_stop_line(self, point) -> float:
+        """Điểm đã vượt qua vạch dừng bao nhiêu px (âm = chưa tới vạch). Chỉ xét trong bề ngang vạch dừng: điểm ở ngoài
+        hai đầu vạch (VD sát lề / dải phân cách) -> -inf."""
+        (ax, ay), (bx, by) = self.stop_line
+        dx, dy = bx - ax, by - ay
+        t = ((point[0] - ax) * dx + (point[1] - ay) * dy) / max(dx * dx + dy * dy, 1e-6)
+        return self._beyond * self._side_of_stop_line(point) if 0 <= t <= 1 else -math.inf
+
+    def _check_front_over(self, v, bbox, frame_idx, states):
+        """Xe dừng ĐÈ LÊN vạch: bánh sau còn trong làn chờ nhưng đầu xe đã lố qua vạch dừng quá LINE_BAND_PX rồi đứng
+        yên quá observe_seconds, khi đèn lúc đầu xe lố vạch cấm đi thẳng (stop_forbidden) -> dừng sai vạch, như xe qua
+        hẳn vạch rồi đứng yên. Xe đang chạy qua vạch thì bánh sau qua theo ngay -> chuyển OBSERVING, không xét ở đây."""
+        x1, y1, x2, y2 = bbox
+        front = ((x1 + x2) / 2.0, y2 - FRONT_LENGTH_FRAC * (y2 - y1))
+        if self._past_stop_line(front) <= LINE_BAND_PX:
+            v["front_lights"] = v["front_still"] = None
+            return
+        if v["front_lights"] is None:
+            v["front_lights"] = dict(states)
+        still = v["front_still"]
+        if still is None or math.dist(front, still[1]) >= STILL_PX:    # còn nhích lên: tính đứng yên lại từ chỗ mới
+            v["front_still"] = still = (frame_idx, front)
+        if frame_idx - still[0] >= self.max_observe_frames and stop_forbidden(v["front_lights"]):
+            self._mark_violation(v, "STOP_LINE", "Dừng đè vạch khi đèn đỏ")
+
     def _check_exit(self, v, pos, frame_idx):
         """Hướng đi theo vùng, vùng rẽ được ưu tiên hơn vùng đi thẳng (xem đầu file).
         Qua vạch khi đèn đỏ rồi đứng yên quá observe_seconds -> dừng sai vạch."""
-        cross_frame, cross_pos, lights = v["cross"]
+        lights = v["cross_lights"]
         v["zone"] = next((n for n in ("left", "right", "straight") if n in self.exits and inside(self.exits[n], pos)), None)
         if v["zone"] in ("left", "right"):
             self._resolve(v, ZONE_DIRECTIONS[v["zone"]], lights)
@@ -314,9 +355,9 @@ class TrafficViolationTracker:
             if v["out_streak"] >= self.leave_frames and self._went_straight_far(v):
                 self._resolve(v, "STRAIGHT", lights)
                 return
-        if (frame_idx - cross_frame >= self.max_observe_frames and stop_forbidden(lights)
-                and math.dist(pos, cross_pos) < STILL_PX):
-            self._mark_violation(v, f"Vi pham: Qua stopline va dung yen qua {self.observe_seconds:.1f}s khi den do")
+        if (frame_idx - v["cross_frame"] >= self.max_observe_frames and stop_forbidden(lights)
+                and math.dist(pos, v["cross_pos"]) < STILL_PX):
+            self._mark_violation(v, "STOP_LINE", "Dừng quá vạch khi đèn đỏ")
 
     def _mark_lost(self, frame_idx):
         """
@@ -332,13 +373,13 @@ class TrafficViolationTracker:
             if v["status"] != VehicleStatus.OBSERVING or v["lost"] or frame_idx - v["last_frame"] < self.lost_frames:
                 continue
             v["lost"] = True
-            lights = v["cross"][2]
+            lights = v["cross_lights"]
             if v["in_straight"] and self._went_straight_far(v):
                 self._resolve(v, "STRAIGHT", lights)
             elif (turn := self._adjacent_turn(v)) is not None:
                 self._resolve(v, ZONE_DIRECTIONS[turn], lights)
             elif not any(direction_allowed(lights, ZONE_DIRECTIONS[name]) for name in self.exits):
-                self._mark_violation(v, "Vi pham: Vuot den do (mat dau truoc khi vao vung ra)")
+                self._mark_violation(v, "RED_LIGHT", "Vượt đèn đỏ (mất dấu)")
             else:
                 v["reason"] = "Mất dấu trước khi vào vùng ra"
 
@@ -361,28 +402,28 @@ class TrafficViolationTracker:
         return v["depth"] >= STRAIGHT_MIN_LENGTHS * (v["bbox"][3] - v["bbox"][1])
 
     def _resolve(self, v, direction, lights):
-        """So hướng đi với đèn lúc qua vạch -> VIOLATION / LEGITIMATE / LEGAL_PASS.
-        Câu lý do giữ dạng không dấu: utils/labels.classify_reason và thanh bên dựa vào các cụm từ này."""
+        """So hướng đi với đèn lúc qua vạch -> VIOLATION / LEGITIMATE / LEGAL_PASS."""
         v["direction"] = direction
         if direction == "STRAIGHT":
             if direction_allowed(lights, "STRAIGHT"):
-                v.update(status=VehicleStatus.LEGAL_PASS, reason="Di thang hop le")
+                v.update(status=VehicleStatus.LEGAL_PASS, reason="Đi thẳng hợp lệ")
             else:
-                self._mark_violation(v, "Vi pham: Di thang khi den do")
+                self._mark_violation(v, "RED_LIGHT", "Đi thẳng khi đèn đỏ")
             return
-        side = "phai" if direction == "RIGHT" else "trai"
+        side = "phải" if direction == "RIGHT" else "trái"
         if direction_allowed(lights, direction):
-            v.update(status=VehicleStatus.LEGITIMATE, reason=f"Re {side} hop le")
-            self.legitimate_turn_count += 1
+            v.update(status=VehicleStatus.LEGITIMATE, reason=f"Rẽ {side} hợp lệ")
             if direction == "RIGHT":
                 self.legitimate_right_count += 1
             else:
                 self.legitimate_left_count += 1
         else:
-            self._mark_violation(v, f"Vi pham: Re {side} khi den do")
+            self._mark_violation(v, "RED_LIGHT", f"Rẽ {side} khi đèn đỏ")
 
-    def _mark_violation(self, v, reason):
-        v.update(status=VehicleStatus.VIOLATION, reason=reason)
+    def _mark_violation(self, v, violation_type, reason):
+        """violation_type: mã trong utils/labels.VIOLATION_TYPES ('RED_LIGHT' | 'STOP_LINE');
+        reason: câu mô tả ngắn hiện trên thanh bên video và lưu vào violations.ai_reason."""
+        v.update(status=VehicleStatus.VIOLATION, violation_type=violation_type, reason=reason)
         self.violation_count += 1
 
     def _update_lights(self, raw, frame_idx) -> dict:
@@ -428,7 +469,7 @@ class TrafficViolationTracker:
             return self.STATE_COLORS["green"], 2
         if st == VehicleStatus.OBSERVING:
             if v["zone"] and not v["lost"]:     # đang trong vùng ra, chưa chốt (VD vùng đi thẳng, có thể còn rẽ)
-                ok = direction_allowed(v["cross"][2], ZONE_DIRECTIONS[v["zone"]])
+                ok = direction_allowed(v["cross_lights"], ZONE_DIRECTIONS[v["zone"]])
                 return self.STATE_COLORS["green" if ok else "red"], 2
             return (0, 215, 255), 1             # vàng: đã qua vạch, chưa vào vùng ra
         if st == VehicleStatus.APPROACHING:
@@ -459,7 +500,7 @@ class TrafficViolationTracker:
         return frame
 
     def _draw_hud(self, frame, frame_idx):
-        """Bảng thống kê góc trên bên phải: đang theo dõi / vượt đèn đỏ / rẽ hợp lệ."""
+        """Bảng thống kê góc trên bên phải: đang theo dõi / số vi phạm (mọi loại) / rẽ hợp lệ."""
         from utils.draw_style import C_BG, C_LINE_HUD, C_OK, C_SIGNAL, C_T1, C_T2, C_T3, dot, rounded_rect
         from utils.text_render import TextLayer
 
@@ -467,7 +508,7 @@ class TrafficViolationTracker:
                         if v["status"] == VehicleStatus.OBSERVING and frame_idx - v["last_frame"] <= 5)
         rows = [
             ("Đã qua vạch, chờ vào vùng ra", str(observing), C_T3),
-            ("Vượt đèn đỏ", str(self.violation_count), C_SIGNAL),
+            ("Vi phạm", str(self.violation_count), C_SIGNAL),
             (f"Rẽ hợp lệ (phải {self.legitimate_right_count}, trái {self.legitimate_left_count})",
              str(self.legitimate_turn_count), C_OK),
         ]

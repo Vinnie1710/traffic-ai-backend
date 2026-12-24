@@ -76,9 +76,9 @@ class Location(Base):
     address: Mapped[Optional[str]] = mapped_column(Unicode(255), nullable=True)
     latitude: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     longitude: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
-    # Các vùng của camera (JSON, tọa độ tỉ lệ 0..1): làn chờ + lối ra
-    #   {"bottom": [[x, y], ...], "left": [...], "straight": [...], "right": [...]}
-    # Vẽ ở trang Địa điểm; NULL = chưa vẽ -> chưa phân tích được video của địa điểm này.
+    # Các vùng của camera (JSON, tọa độ tỉ lệ 0..1): làn chờ + lối ra + ROI đèn tín hiệu, xem schemas/location.py
+    #   {"bottom": [[x, y], ...], "left": [...], "straight": [...], "right": [...], "lights": [{...}, ...]}
+    # NULL = chưa vẽ -> chưa phân tích được video của địa điểm này.
     zones: Mapped[Optional[str]] = mapped_column(Unicode(), nullable=True)
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False, default=_now)
 

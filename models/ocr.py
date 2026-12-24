@@ -2,11 +2,10 @@
 #
 # Mô hình: cct-s-v2-global của fast-plate-ocr (MIT, https://github.com/ankandrew/fast-plate-ocr), huấn luyện trên biển
 # số nhiều nước, có Việt Nam. Ảnh cắt SÁT biển số (1 hoặc 2 dòng) -> 128x64 RGB -> đọc CẢ CHUỖI một lần: 10 ô ký tự,
-# '_' = ô trống. Trên 33 biển có đáp án (video mẫu) đọc đúng hoàn toàn 85%, đúng 96% ký tự.
-# Mọi biển của 1 khung hình đọc chung 1 lần chạy (read_plates): ~12 ms cho tới 8 biển trên GPU.
+# '_' = ô trống. Mọi biển của 1 khung hình đọc chung 1 lần chạy (read_plates).
 #
-# File .onnx được chuyển sang PyTorch (onnx2torch) để chạy trên GPU bằng chính PyTorch CUDA của YOLO, rồi "đóng băng"
-# với lô cố định OCR_BATCH (torch.jit.trace): đồ thị gốc tính lại kích thước ở mỗi bước nên chạy trực tiếp rất chậm.
+# File .onnx được chuyển sang PyTorch (onnx2torch) để chạy trên GPU, rồi "đóng băng" với lô cố định OCR_BATCH
+# (torch.jit.trace): chạy thẳng đồ thị gốc rất chậm vì nó tính lại kích thước ở mỗi bước.
 import re
 import warnings
 
@@ -17,7 +16,7 @@ import torch
 from onnx2torch import convert
 
 from models.weights import OCR_WEIGHTS
-from models.yolo_types import DEVICE
+from models.runtime import DEVICE, GraphedForward
 
 ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_"
 PAD_CHAR = "_"
@@ -48,6 +47,8 @@ def _load_model():
 
 
 ocr_model, _PLATE_OUT = _load_model()
+# Lô cố định -> 1 kích thước đầu vào -> 1 CUDA graph (models/runtime.py), đầu ra giống hệt chạy thường
+_run_ocr = GraphedForward(ocr_model, "mô hình OCR biển số")
 
 # Biển số Việt Nam: mã tỉnh 2 số + sê-ri 1–2 chữ (+ 1 số, biển xe máy) + 4–5 số -> chèn '-' giữa sê-ri và số thứ tự.
 # Ưu tiên phần số 5 chữ số (biển hiện hành): 30E06972 -> 30E-06972, 29Y148985 -> 29Y1-48985.
@@ -83,7 +84,7 @@ def read_plates(plate_imgs, min_chars: int = 2) -> list:
             n = len(chunk)
             if n < OCR_BATCH:                          # đồ thị đóng băng cần đủ lô -> thêm ảnh trống
                 chunk = np.concatenate([chunk, np.zeros((OCR_BATCH - n, IMG_H, IMG_W, 3), np.uint8)])
-            res = ocr_model(torch.from_numpy(chunk).to(_device))
+            res = _run_ocr(torch.from_numpy(chunk).to(_device))
             res = res if _PLATE_OUT is None else res[_PLATE_OUT]
             probs.append(res[:n].float().cpu().numpy())
     probs = np.concatenate(probs)                      # (số biển, 10 ô, 37 ký tự) — đã qua softmax
@@ -98,7 +99,3 @@ def read_plates(plate_imgs, min_chars: int = 2) -> list:
         out[i] = (format_plate(text), float(np.mean(p[keep, best[keep]])))
     return out
 
-
-def read_plate_details(plate_img) -> tuple:
-    """Đọc 1 ảnh cắt biển số. Trả về (chuỗi biển số, độ tin cậy 0..1) hoặc (None, 0.0)."""
-    return read_plates([plate_img])[0]

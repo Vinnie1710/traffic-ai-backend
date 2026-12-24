@@ -1,19 +1,21 @@
 # server.py
 # Điểm khởi chạy chính của Backend API (FastAPI) kết nối với Angular Frontend
+import io
 import os
 import re
 import sys
 import tempfile
+import threading
 
-# NumPy (OpenBLAS) mặc định cấp sẵn bộ đệm cho MỖI luồng CPU ngay khi import: máy 20 luồng mất ~620 MB bộ nhớ cho mỗi
-# tiến trình, dù hệ thống không dùng phép tính ma trận lớn nào của NumPy (YOLO / OCR chạy trên PyTorch). 1 luồng: ~9 MB.
+# NumPy (OpenBLAS) mặc định cấp sẵn bộ đệm cho MỖI luồng CPU ngay khi import (tốn hàng trăm MB trên máy nhiều nhân),
+# dù hệ thống không cần NumPy tính ma trận lớn (YOLO / OCR chạy trên PyTorch) -> chỉ dùng 1 luồng.
 # Phải đặt TRƯỚC khi import numpy / cv2; tiến trình con (chế độ reload) thừa hưởng biến môi trường này.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 # Log có emoji / tiếng Việt: console không dùng UTF-8 (ghi log ra file, cmd cp1252) thì in '?' thay cho ký tự
 # không hiển thị được, thay vì lỗi UnicodeEncodeError làm dừng server.
 for _stream in (sys.stdout, sys.stderr):
-    if hasattr(_stream, "reconfigure"):
+    if isinstance(_stream, io.TextIOWrapper):
         _stream.reconfigure(errors="replace")
 
 # File upload lớn được Starlette ghi tạm ra thư mục TEMP của hệ thống (mặc định ổ C). Ổ C đầy -> upload báo
@@ -28,29 +30,33 @@ if __name__ == "__main__":
     # theo dõi file không phải giữ cả ứng dụng trong bộ nhớ.
     # Mặc định tự khởi động lại khi sửa code (.py). Khởi động lại giữa chừng làm hỏng lần phân tích video đang chạy
     # -> cần phân tích video dài mà không bị gián đoạn thì chạy: python server.py --no-reload
+    # Chỉ theo dõi các thư mục code của dự án: không thì uvicorn liên tục quét cả nghìn file trong .venv và ban-cu, tranh
+    # CPU với việc giải mã video. (Sửa chính server.py thì phải tự khởi động lại server.)
     import uvicorn
-    uvicorn.run("server:app", host="0.0.0.0", port=8000, reload="--no-reload" not in sys.argv)
+    reload = "--no-reload" not in sys.argv
+    code_dirs = [os.path.join(os.path.dirname(os.path.abspath(__file__)), d)
+                 for d in ("api", "database", "models", "schemas", "utils")]
+    uvicorn.run("server:app", host="0.0.0.0", port=8000, reload=reload, reload_dirs=code_dirs if reload else None)
     raise SystemExit(0)
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from database.connection import engine, Base, SessionLocal
 import database.models  # noqa: F401  (đăng ký toàn bộ bảng vào Base.metadata)
-from database.seed_data import seed_lookups
-from database.migrate import add_missing_columns, mark_interrupted_tasks
-from api.violations import router as violations_router
 from api.analyze import router as analyze_router
-from api.statistics import router as statistics_router
-from api.locations import router as locations_router
 from api.auth import router as auth_router
-from api.users import router as users_router
-from api.system import router as system_router
 from api.deps import MEDIA_COOKIE, find_valid_session, get_current_user
-from fastapi import Depends, Request
-from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse
+from api.locations import router as locations_router
+from api.statistics import router as statistics_router
+from api.system import router as system_router
+from api.users import router as users_router
+from api.violations import router as violations_router
+from database.connection import Base, SessionLocal, engine
+from database.migrate import add_missing_columns, mark_interrupted_tasks
+from database.seed_data import seed_lookups
 
 # 1. Tạo các bảng còn thiếu (users, locations, videos, analysis_tasks, ...) và thêm cột mới vào bảng đã có
 Base.metadata.create_all(bind=engine)
@@ -64,6 +70,25 @@ try:
     mark_interrupted_tasks(db)
 finally:
     db.close()
+
+
+# 2b. Nạp trước mô hình AI ở luồng nền (utils/pipeline.warm_up): server vẫn bật ngay, lần phân tích đầu tiên khỏi chờ
+#     ~10 s nạp mô hình / khởi động GPU. Giữ khoá phân tích: video gửi lên trong lúc nạp sẽ chờ nạp xong mới chạy.
+def _warm_up_ai():
+    import time
+
+    from api.analysis_runner import PIPELINE_LOCK
+    from utils.pipeline import warm_up
+    with PIPELINE_LOCK:
+        started = time.perf_counter()
+        try:
+            warm_up()
+            print(f"✅ Đã nạp sẵn mô hình AI ({time.perf_counter() - started:.1f} s)", flush=True)
+        except Exception as exc:     # lỗi GPU / thiếu file trọng số: lần phân tích sau vẫn tự nạp và báo lỗi rõ ràng
+            print(f"⚠️  Không nạp trước được mô hình AI: {exc}", flush=True)
+
+
+threading.Thread(target=_warm_up_ai, name="ai-warmup", daemon=True).start()
 
 # 3. Khởi tạo FastAPI App
 app = FastAPI(

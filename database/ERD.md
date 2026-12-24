@@ -39,7 +39,7 @@ erDiagram
         nvarchar address
         float latitude
         float longitude
-        nvarchar zones "JSON làn chờ + vùng ra trái / thẳng / phải"
+        nvarchar zones "JSON làn chờ + vùng ra trái / thẳng / phải + ROI đèn"
     }
     VIDEOS {
         int id PK

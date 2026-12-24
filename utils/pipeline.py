@@ -12,31 +12,36 @@
 import queue
 import threading
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import cv2
 
 from models.weights import LICENSE_PLATE_WEIGHTS, OCR_WEIGHTS, VEHICLE_WEIGHTS
 from utils.frame_enhance import enhance_frame
 
-# Mô hình phát hiện chạy trên mỗi khung hình: key -> (tên hiển thị, đường dẫn file weights, module)
-# Đường dẫn lấy từ models/weights.py — đúng file mà các module models/*.py thực sự nạp.
+class ModelInfo(NamedTuple):
+    name: str          # tên hiển thị
+    weights: str       # đường dẫn file trọng số (models/weights.py: đúng file các module models/*.py nạp)
+    module: str        # module nạp mô hình
+
+
+# Mô hình phát hiện có thống kê theo lần phân tích (bảng task_model_stats)
 MODEL_INFO = {
-    "Vehicle": ("Vehicle Detector + ByteTrack", VEHICLE_WEIGHTS, "models.vehicle"),
-    "License Plate": ("License Plate Detector", LICENSE_PLATE_WEIGHTS, "models.license_plate"),
+    "Vehicle": ModelInfo("Vehicle Detector + ByteTrack", VEHICLE_WEIGHTS, "models.vehicle"),
+    "License Plate": ModelInfo("License Plate Detector", LICENSE_PLATE_WEIGHTS, "models.license_plate"),
 }
 # OCR biển số (fast-plate-ocr): chạy trên ảnh cắt biển số (không có thống kê theo khung hình)
-OCR_INFO = ("Plate OCR (fast-plate-ocr)", OCR_WEIGHTS, "models.ocr")
+OCR_INFO = ModelInfo("Plate OCR (fast-plate-ocr)", OCR_WEIGHTS, "models.ocr")
 
-PROCESS_SIZE = (1280, 720)     # xử lý ở 1280x720: nhanh hơn ~5 lần so với 4K, ngưỡng thuật toán ổn định
-# Giải mã video bằng 2 luồng. Mặc định FFmpeg dùng số luồng = số nhân CPU, mỗi luồng giữ bộ đệm khung riêng:
-# video 4K H.265 (HEVC) tốn ~700 MB; máy thiếu bộ nhớ thì OpenCV trả "hết video" ngay khung đầu mà KHÔNG báo lỗi.
-# 2 luồng: ~170 MB, vẫn đủ nhanh vì mô hình AI mới là phần chậm nhất.
+PROCESS_SIZE = (1280, 720)     # xử lý ở 1280x720 thay vì độ phân giải gốc: nhanh hơn nhiều, ngưỡng thuật toán ổn định
+# Giải mã video bằng 2 luồng thay vì mặc định (= số nhân CPU, mỗi luồng giữ bộ đệm riêng): video 4K tốn nhiều RAM,
+# máy thiếu bộ nhớ thì OpenCV báo "hết video" ngay khung đầu mà KHÔNG báo lỗi. 2 luồng vẫn đủ nhanh.
 VIDEO_DECODE_THREADS = 2
 SIDEBAR_WIDTH = 416            # 1280 + 416 = 1696 chia hết cho 16 -> nén video không lỗi macroblock
-# Video nhiều khung/giây (VD 50 / 60 fps) chỉ xử lý 1 trong mỗi `stride` khung -> còn ~25 khung/giây như camera giao
-# thông thường. Các ngưỡng của luật vượt đèn tính theo GIÂY nên không đổi; video kết quả cũng ~25 khung/giây.
+# Video 50 / 60 fps chỉ xử lý 1 trong mỗi `stride` khung -> còn ~25 khung/giây. Ngưỡng của luật vượt đèn tính theo
+# GIÂY nên không bị ảnh hưởng.
 TARGET_PROCESS_FPS = 25
-# Số khung giải mã sẵn chờ luồng chính (mỗi khung ~28 MB với video 4K: khung gốc + khung 720p) -> giữ ít cho đỡ RAM.
+# Số khung giải mã sẵn chờ luồng chính (khung 4K rất nặng) -> giữ ít cho đỡ RAM.
 PREFETCH_DEPTH = 3
 
 
@@ -84,7 +89,7 @@ class VideoFrames:
 class FramePrefetcher:
     """
     Đọc + giải mã + chuẩn bị khung hình (TrafficPipeline.prepare: thu nhỏ 720p + tăng nét) ở LUỒNG NỀN, trong lúc luồng
-    chính chạy mô hình AI: hai việc này (~45 ms/khung với video 4K HEVC) không còn làm luồng chính phải chờ.
+    chính chạy mô hình AI -> luồng chính không phải chờ giải mã.
     OpenCV nhả GIL khi giải mã / xử lý ảnh nên hai luồng chạy song song thật.
     Duyệt: (số thứ tự khung trong video, khung gốc, khung đã chuẩn bị). Dùng xong (kể cả khi lỗi / huỷ) phải close().
     `read`: số khung đã đọc của video (như VideoFrames.read).
@@ -135,6 +140,47 @@ class FramePrefetcher:
         self._thread.join()
 
 
+class FrameWriter:
+    """
+    Ghi khung kết quả vào video ở LUỒNG NỀN, đúng thứ tự: luồng chính (mô hình AI) không phải chờ nén video và việc
+    thêm on_frame(canvas) cho mỗi khung (VD mã hoá ảnh xem trực tiếp). OpenCV nhả GIL khi
+    nén / mã hoá nên hai luồng chạy song song thật. Dùng xong (kể cả khi lỗi / huỷ) phải close() rồi mới release()
+    VideoWriter; lỗi ở luồng nền (VD hết chỗ ghi đĩa) được báo lại ở write() kế tiếp hoặc qua `error` sau close().
+    """
+    _END = object()
+
+    def __init__(self, writer: cv2.VideoWriter, on_frame=None, depth: int = 4):
+        self._writer, self._on_frame = writer, on_frame
+        self._queue: queue.Queue = queue.Queue(maxsize=depth)   # mỗi khung ~3,7 MB (1696x720)
+        self.error: Exception | None = None
+        self._closed = False
+        self._thread = threading.Thread(target=self._work, name="frame-writer", daemon=True)
+        self._thread.start()
+
+    def _work(self):
+        while (canvas := self._queue.get()) is not self._END:
+            if self.error is not None:
+                continue                         # đã lỗi: bỏ các khung còn lại, chờ close()
+            try:
+                self._writer.write(canvas)
+                if self._on_frame is not None:
+                    self._on_frame(canvas)
+            except Exception as exc:
+                self.error = exc
+
+    def write(self, canvas) -> None:
+        if self.error is not None:
+            raise self.error
+        self._queue.put(canvas)
+
+    def close(self) -> None:
+        """Ghi nốt các khung còn trong hàng đợi rồi dừng luồng nền. Gọi nhiều lần không sao."""
+        if not self._closed:
+            self._closed = True
+            self._queue.put(self._END)
+            self._thread.join()
+
+
 def check_frames_read(read: int, total: int) -> None:
     """Đọc hết video mà thiếu khung -> báo lỗi thay vì coi là hoàn thành (kết quả sẽ thiếu vi phạm).
     Cho phép lệch ~2%: số khung khai báo trong file .mov thường lớn hơn số đọc được một chút."""
@@ -143,6 +189,26 @@ def check_frames_read(read: int, total: int) -> None:
     if total > 0 and read < total * 0.98 - 2:
         raise RuntimeError(f"Video dừng đọc ở khung {read}/{total} (máy thiếu bộ nhớ hoặc file video bị lỗi), "
                            "kết quả không đầy đủ. Hãy đóng bớt ứng dụng rồi phân tích lại")
+
+
+def warm_up() -> None:
+    """Nạp mô hình AI + chạy thử trên ảnh trống: khởi động GPU, dựng bộ dự đoán của Ultralytics, ghi CUDA graph
+    (models/runtime.py) -> lần phân tích đầu tiên sau khi bật server khỏi phải chờ ~10 s.
+    server.py gọi ở luồng nền lúc khởi động, giữ khoá phân tích."""
+    import numpy as np
+
+    from models.license_plate import detect_plates
+    from models.ocr import read_plates
+    from models.vehicle import track_vehicles
+
+    frame = np.zeros((PROCESS_SIZE[1], PROCESS_SIZE[0], 3), np.uint8)
+    for _ in range(2):                                 # lần 1 dựng bộ dự đoán, lần 2 ghi CUDA graph
+        track_vehicles(frame)
+    reset_vehicle_tracker()
+    rear = np.zeros((260, 330, 3), np.uint8)           # cỡ vùng đuôi xe máy gần camera trên khung 4K
+    for _ in range(2):
+        detect_plates(rear, 0.14)
+    read_plates([np.zeros((40, 120, 3), np.uint8)])
 
 
 def reset_vehicle_tracker():
@@ -163,16 +229,12 @@ class TrafficPipeline:
         'right': ..., 'lights': [{'points': [[x, y], ...], 'kind': 'round' | 'arrow', 'controls': ['left', ...]}]}.
         """
         # Nạp mô hình khi tạo pipeline (không làm chậm lúc khởi động server)
-        from models.license_plate import detect_license_plate
         from models.vehicle import track_vehicles
         from utils.plate_reader import PlateReader
         from utils.traffic_violation import LightReader, TrafficViolationTracker
         from utils.violation_sidebar import ViolationSidebar
 
-        self._detect = {
-            "License Plate": detect_license_plate,
-            "Vehicle": track_vehicles,
-        }
+        self._track_vehicles = track_vehicles
         self.stride = frame_stride(video_fps)
         self.fps = fps = video_fps / self.stride
         self.width, self.height = PROCESS_SIZE
@@ -184,6 +246,7 @@ class TrafficPipeline:
         # Màu đèn: đọc điểm ảnh trong các ROI đèn (cùng thứ tự zones['lights'] mà tracker dùng)
         self.light_reader = LightReader([lt["points"] for lt in zones.get("lights") or []])
         self.stats = {k: {"detections": 0, "conf_sum": 0.0} for k in MODEL_INFO}
+        self.stats["License Plate"] = self.plates.stats          # mô hình dò biển chạy trong PlateReader (đuôi xe)
         self.seen_track_ids: set[int] = set()                    # mọi ID xe ByteTrack đã gán -> "phương tiện đã quét"
         self._forget_every = max(1, int(round(fps)))             # mỗi giây dọn xe đã rời khung hình lâu
         reset_vehicle_tracker()
@@ -213,21 +276,22 @@ class TrafficPipeline:
 
         # Phương tiện (+ theo dõi ID) và màu đèn trong các ROI đèn (trên khung gốc: đèn ở xa chỉ vài điểm ảnh
         # trên khung 720p, và chưa qua tăng nét / tăng tương phản) -> luật vượt đèn
-        vehicle = self._run("Vehicle", frame)
-        if vehicle.boxes is not None and vehicle.boxes.id is not None:
-            self.seen_track_ids.update(int(i) for i in vehicle.boxes.id.tolist())
+        vehicle = self._run_vehicle(frame)
+        # Khung xe chép về CPU 1 LẦN: các bước sau đọc từng xe, đọc thẳng tensor GPU thì MỖI lần đọc là 1 lần chép chậm.
+        boxes = vehicle.boxes.cpu() if vehicle.boxes is not None else None
+        if boxes is not None and boxes.id is not None:
+            self.seen_track_ids.update(int(i) for i in boxes.id.tolist())
         self.tracker.update(
-            frame_idx=frame_idx, vehicle_boxes=vehicle.boxes, vehicle_names=vehicle.names,
+            frame_idx=frame_idx, vehicle_boxes=boxes, vehicle_names=vehicle.names,
             light_colors=self.light_reader.read(orig_frame),
         )
 
-        # Biển số: xe ở làn chờ / có thể / đã vi phạm, CHƯA chốt biển, tới phiên đọc ở khung này.
-        # Không có xe nào -> bỏ qua cả mô hình dò biển trên khung.
-        self.plates.set_vehicles(vehicle.boxes)
-        to_read = self.plates.due(self.tracker.plate_candidates(vehicle.boxes), frame_idx)
+        # Biển số: xe ở làn chờ / có thể / đã vi phạm, CHƯA chốt biển, tới phiên đọc ở khung này -> dò biển ở đuôi
+        # từng xe trên khung gốc + OCR (utils/plate_reader.py)
+        self.plates.set_vehicles(boxes)
+        to_read = self.plates.due(self.tracker.plate_candidates(boxes), frame_idx)
         if to_read:
-            plate = self._run("License Plate", frame)
-            self.plates.update(to_read, plate.boxes, frame, orig_frame=orig_frame)
+            self.plates.update(to_read, frame, orig_frame=orig_frame)
         self.sidebar.refresh_violation_plates()   # vi phạm đã ghi: thay bằng biển số bình chọn mới nhất
         prev_count = len(self.sidebar.violations_history)
         self.sidebar.check_violations(self.tracker, frame, frame_idx, orig_frame=orig_frame)
@@ -242,12 +306,12 @@ class TrafficPipeline:
         canvas = self.sidebar.render(frame, frame_idx, scanned=len(self.seen_track_ids))
         return FrameResult(canvas=canvas, new_violations=new_items, evidence_frame=evidence_frame)
 
-    def _run(self, key: str, frame):
-        """Chạy 1 mô hình trên khung hình + cộng dồn thống kê (số phát hiện, độ tin cậy) -> Results."""
-        r = self._detect[key](frame)[0]
+    def _run_vehicle(self, frame):
+        """Mô hình phương tiện (+ ByteTrack) trên khung hình + cộng dồn thống kê (số phát hiện, độ tin cậy) -> Results."""
+        r = self._track_vehicles(frame)[0]
         if r.boxes is not None and len(r.boxes) > 0:
-            self.stats[key]["detections"] += len(r.boxes)
-            self.stats[key]["conf_sum"] += float(r.boxes.conf.sum())
+            self.stats["Vehicle"]["detections"] += len(r.boxes)
+            self.stats["Vehicle"]["conf_sum"] += float(r.boxes.conf.sum())
         return r
 
     # ───────────────────────────── thống kê ─────────────────────────────
@@ -260,7 +324,7 @@ class TrafficPipeline:
         from models.weights import weight_label
         return {
             key: {
-                "weight": weight_label(MODEL_INFO[key][1]),
+                "weight": weight_label(MODEL_INFO[key].weights),
                 "detections": s["detections"],
                 "avg_confidence": round(s["conf_sum"] / s["detections"], 4) if s["detections"] else None,
             }

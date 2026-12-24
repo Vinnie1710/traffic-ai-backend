@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session, joinedload
 from database.connection import get_db
 from database.lookups import violation_counts, violation_query
 from database.models import AnalysisTask, Location, User, Video, Violation, ViolationType
-from api.analysis_runner import CANCEL_REQUESTS, process_video_task
+from api.analysis_runner import CANCEL_REQUESTS, LIVE_PREVIEW, process_video_task
 from api.deps import get_current_user, require_admin
 from api.cleanup import delete_task_results, delete_video_if_orphan
 from api.locations import video_frame_jpeg
@@ -335,6 +335,23 @@ def cancel_task(task_id: str, db: Session = Depends(get_db)):
     raise HTTPException(status_code=409, detail="Lần phân tích này đã kết thúc, không thể huỷ")
 
 
+@router.get("/tasks/{task_id}/preview", dependencies=_AUTH,
+            responses={200: {"content": {"image/jpeg": {}}}, 204: {"description": "Chưa có khung hình để xem"}})
+def get_task_preview(task_id: str, db: Session = Depends(get_db)):
+    """
+    Xem trực tiếp: khung hình AI vừa xử lý của lần phân tích đang chạy (JPEG, đã vẽ vùng, viền đèn, khung xe, thanh
+    vi phạm). 204 = chưa có khung (đang chờ / khởi động mô hình, hoặc vừa bắt đầu xem) hoặc lần phân tích đã kết thúc.
+    Mỗi lần hỏi đánh dấu "đang có người xem": vòng phân tích chỉ mã hoá khung khi có người xem.
+    """
+    task = db.get(AnalysisTask, task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy lần phân tích")
+    jpeg = LIVE_PREVIEW.request(task_id) if task.status in ("pending", "processing") else None
+    if jpeg is None:
+        return Response(status_code=204)
+    return Response(content=jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
 @router.delete("/tasks/{task_id}", status_code=204)
 def delete_task(task_id: str, db: Session = Depends(get_db), _admin: User = Depends(require_admin)):
     """Xoá 1 lần phân tích cùng toàn bộ kết quả (vi phạm, ảnh bằng chứng, video kết quả).
@@ -428,14 +445,14 @@ def get_output_details(db: Session = Depends(get_db)):
 
     stats_by_name = {s.model_name: s for s in task.model_stats} if task else {}
     model_stats = {}
-    for key, (display, weight_path, module) in MODEL_INFO.items():
+    for key, info in MODEL_INFO.items():
         s = stats_by_name.get(key)
         model_stats[key] = {
-            "model_name": display,
-            "weight_file": s.weight_file if s else weight_label(weight_path),
+            "model_name": info.name,
+            "weight_file": s.weight_file if s else weight_label(info.weights),
             "detections": s.detections if s else 0,
             "avg_confidence": s.avg_confidence if s else None,
-            "classes": _model_classes(module),
+            "classes": _model_classes(info.module),
         }
 
     return {

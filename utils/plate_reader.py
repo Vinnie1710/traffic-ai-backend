@@ -1,31 +1,28 @@
 # utils/plate_reader.py
 # Đọc biển số các xe có thể cần cho hồ sơ vi phạm (TrafficViolationTracker.plate_candidates) qua nhiều khung hình rồi
 # BÌNH CHỌN ra biển đúng nhất của từng xe; xe đã chốt biển (SETTLE_VOTES) thì thôi đọc.
-#   - Mỗi xe, mỗi lượt đọc: tìm biển THUỘC xe đó (lượt 1: biển mô hình dò biển thấy trên cả khung; lượt 2: dò lại
-#     riêng vùng đuôi xe trên khung gốc nét hơn) -> OCR (models/ocr.py) -> 1 phiếu bầu cho chuỗi đọc được.
-#   - PlateVoteTracker gộp phiếu qua nhiều khung: OCR hay đọc lệch 1–2 ký tự giữa các khung nên chọn theo nhóm chuỗi
-#     gần giống nhau, không chỉ theo số lần đọc.
+#   - Mỗi lượt đọc 1 xe: chạy mô hình dò biển trên vùng ĐUÔI XE của khung gốc (nét hơn khung 720p), lấy biển THUỘC
+#     xe đó -> OCR (models/ocr.py) -> 1 phiếu bầu cho chuỗi đọc được.
+#   - PlateVoteTracker gộp phiếu qua nhiều khung: OCR hay đọc lệch 1–2 ký tự giữa các khung nên gộp các chuỗi gần
+#     giống nhau rồi mới so.
 # Kết quả (ảnh + chữ biển số) dùng cho hồ sơ vi phạm (utils/violation_sidebar.py).
+# Số liệu thử nghiệm các lựa chọn ở đây: utils/traffic_violation.md, mục 9.
 import math
 from functools import lru_cache
 
-from models.license_plate import model as lp_yolo_model
-from models.ocr import read_plate_details, read_plates
-from models.yolo_types import INFER_KW, as_results
+from models.license_plate import detect_plates
+from models.ocr import read_plates
 
 # Xe có mép dưới bbox cách đáy khung hình <= số pixel này coi như đang bị cắt (biển số chưa vào khung)
 BOTTOM_EDGE_PX = 3
-# Mỗi xe đọc biển số tối đa 8 lần / giây: mỗi lần đọc phải chạy lại mô hình dò biển trên vùng đuôi xe (~11 ms / xe),
-# trong khi các khung liền nhau gần như giống hệt nhau. Các xe được xếp lệch khung (theo ID) để tải chia đều.
-# 0 = đọc mọi khung.
+# Mỗi xe đọc biển tối đa 8 lần / giây (các khung liền nhau gần như giống hệt nhau); các xe được xếp lệch khung theo
+# ID để tải chia đều. 0 = đọc mọi khung.
 PLATE_READS_PER_SEC = 8
-# Đọc đủ thì dừng: biển thắng phiếu đúng định dạng biển VN (có '-', >= 7 ký tự) và ĐÚNG chuỗi đó đã đọc ra >= 3 lần
-# -> chốt, thôi đọc xe này. Xe đứng chờ đèn đỏ trước đây bị đọc trung bình 54 lần (tối đa 458) dù biển không đổi.
-# Thử trên 109 xe của 1phut.mov (20 s đầu): 45 xe chốt sớm, 42 xe ra đúng biển như khi đọc hết; 3 xe khác thì 1 xe
-# chốt được biển đúng định dạng trong khi đọc hết lại ra chuỗi rác, 2 xe lệch 1–2 ký tự (không rõ bên nào đúng).
+# Chốt biển, thôi đọc xe này khi: biển thắng phiếu đúng định dạng biển VN (có '-', >= 7 ký tự) và đã đọc ra ĐÚNG
+# chuỗi đó >= 3 lần.
 SETTLE_VOTES = 3
 # Xe đứng yên (chờ đèn đỏ) thì ảnh gần như y hệt giữa các khung -> chỉ đọc lại khi xe đã dịch chuyển ít nhất
-# max(3 px, 5% chiều cao khung xe) kể từ lần đọc trước. Hàng xe nhích lên (lại gần camera) thì đọc tiếp.
+# max(3 px, 5% chiều cao khung xe) kể từ lần đọc trước.
 STILL_READ_PX = 3
 STILL_READ_FRAC = 0.05
 
@@ -188,6 +185,8 @@ class PlateReader:
         self._step = max(1, round(self.fps / PLATE_READS_PER_SEC)) if PLATE_READS_PER_SEC else 1
         self._all_boxes = []          # khung mọi xe ở khung hiện tại (để xét biển thuộc xe nào)
         self._last_read = {}          # track_id -> (tâm x, đáy y) của xe ở lần đọc gần nhất
+        # Thống kê mô hình dò biển (bảng mô hình AI của lần phân tích): số biển nhận cho xe + tổng độ tin cậy
+        self.stats = {"detections": 0, "conf_sum": 0.0}
 
     # ── mỗi khung hình ──
     def due(self, vehicle_boxes, frame_idx):
@@ -208,13 +207,12 @@ class PlateReader:
         self._all_boxes = [tuple(map(int, b.xyxy[0].tolist())) for b in all_vehicle_boxes] \
             if all_vehicle_boxes is not None else []
 
-    def update(self, vehicle_boxes, plate_boxes, frame, orig_frame=None):
+    def update(self, vehicle_boxes, frame, orig_frame=None):
         """
         Đọc biển số các xe `vehicle_boxes` (đã lọc bằng due()) rồi bình chọn. Ảnh biển của mọi xe được gom lại rồi
         OCR một lượt (read_plates). Gọi set_vehicles() trước.
-        Lượt 2 (dò lại vùng đuôi xe) chạy RIÊNG từng xe, không gộp lô: gộp lô thì YOLO đệm mọi ảnh thành ô vuông 640×640
-        thay vì khung vừa ảnh -> biển ở xa đọc khác hẳn (1phut.mov, 20 s đầu: 68/90 xe ra đúng biển so với 86/90) mà
-        cũng không nhanh hơn (ảnh đệm lớn hơn -> mô hình tốn công hơn).
+        Dò biển ở đuôi xe chạy RIÊNG từng xe, không gộp lô: gộp lô thì YOLO đệm mọi ảnh thành ô vuông 640×640, biển ở
+        xa đọc kém hẳn mà cũng không nhanh hơn.
         """
         h = frame.shape[0]
         src, sx, sy = self._source(frame, orig_frame)
@@ -227,11 +225,7 @@ class PlateReader:
                 continue
             track_id = int(v_box.id[0])
             self._last_read[track_id] = ((vbox[0] + vbox[2]) / 2, vbox[3])
-            # Lượt 1: biển tìm trên cả khung. Lượt 2: dò lại riêng vùng đuôi xe (ảnh gốc nét hơn). Lấy ảnh tin cậy hơn.
-            crop, conf = self._plate_in_frame(vbox, plate_boxes, src, sx, sy)
-            crop_rear, conf_rear = self._search_rear(src, vbox, sx, sy, top=0.30, conf=0.14)
-            if crop_rear is not None and (crop is None or conf_rear > conf):
-                crop, conf = crop_rear, conf_rear
+            crop, conf = self._search_rear(src, vbox, sx, sy, top=0.30, conf=0.14)
             if crop is not None and crop.size > 0:
                 jobs.append((track_id, crop, conf))
 
@@ -239,30 +233,9 @@ class PlateReader:
             if plate_text:
                 self.votes.add_reading(track_id, crop, max(det_conf, ocr_conf), plate_text)
 
-    def _plate_in_frame(self, vbox, plate_boxes, src, sx, sy, pad=4):
-        """Lượt 1: trong các biển mô hình dò biển tìm thấy trên cả khung, lấy biển THUỘC xe `vbox` (khớp nhất trong
-        mọi xe) -> (ảnh biển cắt từ `src`, độ tin cậy) hoặc (None, 0.0)."""
-        if plate_boxes is None or len(plate_boxes) == 0:
-            return None, 0.0
-        best = None
-        for p_box in plate_boxes:
-            pb = tuple(map(int, p_box.xyxy[0].tolist()))
-            fit = plate_owned_by(vbox, pb, self._all_boxes)
-            if fit is not None and (best is None or fit < best[0]):
-                best = (fit, pb, float(p_box.conf[0]))
-        if best is None:
-            return None, 0.0
-        _, (px1, py1, px2, py2), p_conf = best
-        sh, sw = src.shape[:2]
-        cy1, cy2 = max(0, int((py1 - pad) * sy)), min(sh, int((py2 + pad) * sy))
-        cx1, cx2 = max(0, int((px1 - pad) * sx)), min(sw, int((px2 + pad) * sx))
-        if cy2 <= cy1 or cx2 <= cx1:
-            return None, 0.0
-        return src[cy1:cy2, cx1:cx2].copy(), p_conf
-
     def _search_rear(self, src, vbox, sx, sy, top=0.30, conf=0.14, pad=4):
         """
-        Lượt 2: chạy lại mô hình biển số trên riêng vùng đuôi xe `vbox` (toạ độ khung 1280×720) của ảnh `src`
+        Chạy mô hình dò biển trên riêng vùng đuôi xe `vbox` (toạ độ khung 1280×720) của ảnh `src`
         (sx, sy: tỉ lệ src / khung 1280×720). Vùng cắt có thể dính biển của xe sát bên -> mỗi biển tìm được
         được đổi về toạ độ khung hình và chỉ nhận nếu THUỘC xe này (plate_owned_by); chọn biển khớp nhất.
         Trả về (ảnh biển, độ tin cậy) hoặc (None, 0.0).
@@ -279,8 +252,8 @@ class PlateReader:
         if sub.size == 0:
             return None, 0.0
         try:
-            res = as_results(lp_yolo_model.predict(sub, conf=conf, verbose=False, **INFER_KW))
-            boxes = res[0].boxes if res else None
+            res = detect_plates(sub, conf)
+            boxes = res[0].boxes.cpu() if res and res[0].boxes is not None else None   # chép về CPU 1 lần
         except Exception:
             return None, 0.0
         if boxes is None or len(boxes) == 0:
@@ -296,6 +269,8 @@ class PlateReader:
         if best is None:
             return None, 0.0
         _, (bx1, by1, bx2, by2), c = best
+        self.stats["detections"] += 1
+        self.stats["conf_sum"] += c
         bx1, by1 = max(0, int(bx1) - pad), max(0, int(by1) - pad)
         bx2, by2 = min(sub.shape[1], int(bx2) + pad), min(sub.shape[0], int(by2) + pad)
         if bx2 <= bx1 or by2 <= by1:
@@ -328,7 +303,7 @@ class PlateReader:
         crop, _ = self._search_rear(src, tuple(map(int, v_bbox)), sx, sy, top=0.35, conf=0.10)
         if crop is None:
             return "", None
-        text, _ = read_plate_details(crop)
+        text, _ = read_plates([crop])[0]
         return text or "", crop
 
     def forget(self, track_ids, keep=()):

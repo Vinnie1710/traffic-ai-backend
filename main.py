@@ -8,32 +8,33 @@
 #                "controls": ["left", "straight", "right"]}, ...]}      (ROI đèn: mỗi vùng ra phải có đèn điều khiển)
 # Không bao giờ ghi đè video kết quả của lần chạy trước.
 import argparse
+import io
 import json
 import os
 import sys
 import time
 from collections import Counter
 
-# NumPy (OpenBLAS) mặc định cấp bộ đệm cho mỗi luồng CPU khi import (~620 MB trên máy 20 luồng) — không cần (xem server.py)
+# NumPy chỉ dùng 1 luồng: mặc định nó cấp bộ đệm cho mọi luồng CPU, tốn RAM mà không cần (xem server.py)
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import cv2  # noqa: E402
 
 # Bảng tổng kết có emoji / tiếng Việt: ghi ra file hoặc console không phải UTF-8 thì in '?' thay vì báo lỗi
 for _stream in (sys.stdout, sys.stderr):
-    if hasattr(_stream, "reconfigure"):
+    if isinstance(_stream, io.TextIOWrapper):
         _stream.reconfigure(errors="replace")
 
-from utils.labels import VIOLATION_TYPES, classify_reason
+from utils.labels import VIOLATION_TYPES, vehicle_label
 from utils.pipeline import (
-    FramePrefetcher, TrafficPipeline, VideoFrames, check_frames_read, open_video, read_fps,
+    FramePrefetcher, FrameWriter, TrafficPipeline, VideoFrames, check_frames_read, open_video, read_fps,
 )
 
 
 def violation_label(v: dict) -> str:
     """Tên loại vi phạm (giống bảng violation_types) từ 1 mục sidebar.violations_history.
     Dùng utils/labels.py (không import database.*) để main.py chạy độc lập, không kết nối SQL Server."""
-    return VIOLATION_TYPES[classify_reason(v.get("reason"))][0]
+    return VIOLATION_TYPES[v["violation_type"]][0]
 
 
 def print_summary(video_path: str, output_path: str, total_frames: int, fps: float, elapsed_sec: float,
@@ -55,8 +56,7 @@ def print_summary(video_path: str, output_path: str, total_frames: int, fps: flo
     print("\n🚨  KẾT QUẢ PHÁT HIỆN VI PHẠM")
     print(f"   Phương tiện đã quét  : {len(pipeline.seen_track_ids)}")
     print(f"   Rẽ hợp lệ            : {tracker.legitimate_turn_count}")
-    print(f"   Vi phạm vượt đèn đỏ  : {tracker.violation_count}")
-    print(f"   Tổng vi phạm (sidebar): {len(violations)}")
+    print(f"   Tổng vi phạm         : {len(violations)}")
 
     type_counts = Counter(violation_label(v) for v in violations)
     if type_counts:
@@ -68,7 +68,7 @@ def print_summary(video_path: str, output_path: str, total_frames: int, fps: flo
         print(f"   {'STT':<5} {'Biển số':<14} {'Loại xe':<10} {'Loại vi phạm':<34} {'Mốc video'}")
         print("   " + "─" * 85)
         for idx, v in enumerate(reversed(violations), 1):      # violations_history: mới nhất ở đầu
-            print(f"   {idx:<5} {v.get('plate_text', 'N/A'):<14} {str(v.get('cls_name', 'N/A'))[:9]:<10} "
+            print(f"   {idx:<5} {v.get('plate_text', 'N/A'):<14} {vehicle_label(v.get('cls_name')) or 'Xe':<10} "
                   f"{violation_label(v):<34} {v.get('time_str', 'N/A')}")
 
     print("\n🤖  THỐNG KÊ MÔ HÌNH AI")
@@ -108,21 +108,25 @@ def run(video_path: str, zones: dict, output_path: str | None = None) -> None:
     out = cv2.VideoWriter(output_path, cv2.VideoWriter.fourcc(*"mp4v"), pipeline.fps, pipeline.output_size)
 
     frames = FramePrefetcher(VideoFrames(cap, pipeline.stride), pipeline.prepare)   # giải mã ở luồng nền
+    writer = FrameWriter(out)                                                       # ghi video ở luồng nền
     start_time = time.time()
     try:
         for frame_idx, (video_frame, raw, frame) in enumerate(frames, 1):
             result = pipeline.process(raw, frame_idx, frame)
-            out.write(result.canvas)
+            writer.write(result.canvas)
             if frame_idx % 30 == 0:
                 print(
-                    f"Xử lý frame {video_frame}/{total_frames} | Vi phạm vượt đèn: {pipeline.tracker.violation_count}"
+                    f"Xử lý frame {video_frame}/{total_frames} | Vi phạm: {pipeline.tracker.violation_count}"
                     f" | Rẽ hợp lệ: {pipeline.tracker.legitimate_turn_count}",
                     flush=True,
                 )
     finally:
         frames.close()                     # dừng luồng đọc trước khi giải phóng VideoCapture
         cap.release()
+        writer.close()                     # ghi nốt khung còn trong hàng đợi trước khi giải phóng VideoWriter
         out.release()
+    if writer.error is not None:
+        raise writer.error
     check_frames_read(frames.read, total_frames)
 
     print_summary(video_path, output_path, frames.read, fps, time.time() - start_time, pipeline)
